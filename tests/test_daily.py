@@ -1737,25 +1737,89 @@ def test_queue_orders_by_tier_then_recency_only(tmp_path):
     assert order.index('new_done') < order.index('old_pending')
 
 
-def test_coverage_metric_counts_settled_videos_only(tmp_path):
+def test_coverage_counts_per_tier_and_judges_only_aged_out_videos(tmp_path):
     con, gov, yt = fresh(tmp_path / "t.db", tiers=(0, 0, 0))
     cfg = json.loads(json.dumps(CFG))
     cfg['collect_tiers'] = [0, 1, 2]
     cfg['schedule']['comment_tracking_days'] = {'0': 30}
 
-    recent = daily._iso_days_ago(2)
-    for vid, state in (('a', 'done'), ('b', 'done'), ('c', 'expired'),
-                       ('d', 'pending'), ('e', 'disabled')):
+    recent, old = daily._iso_days_ago(2), daily._iso_days_ago(40)
+    for vid, pub, state, pages in (
+            ('a', recent, 'done', 1),
+            ('b', recent, 'pending', 2),      # part-way through: collected
+            ('c', recent, 'pending', 0),
+            ('d', old, 'done', 3),
+            ('e', old, 'expired', 0),
+            ('f', old, 'expired', 0),
+            ('g', old, 'disabled', 0),        # uncollectable: not a miss
+            ('h', old, 'deferred', 0),        # parked by decision: not a miss
+            ('i', old, 'unavailable', 1)):    # fetched, then went away
         con.execute("INSERT INTO videos (video_id, channel_id, published_at, "
-                    "comments_state) VALUES (?, ?, ?, ?)",
-                    (vid, CH[0], recent, state))
+                    "comments_state, comment_pages_fetched) VALUES (?, ?, ?, ?, ?)",
+                    (vid, CH[0], pub, state, pages))
     con.commit()
 
-    cov = daily.coverage_within_window(con, cfg, tier=0)
-    # 2 done of 3 settled (done + expired); pending is not settled yet and
-    # disabled was never collectable.
-    assert cov['done'] == 2 and cov['expired'] == 1 and cov['pending'] == 1
-    assert cov['coverage'] == round(2 / 3, 4)
+    cov = daily.comment_coverage(con, cfg, tier=0)
+    assert cov['window_days'] == 30
+    assert cov['discovered'] == 9
+    assert cov['in_window'] == 3
+    assert cov['collected'] == 4                  # a, b, d, i
+    assert cov['collected_past_window'] == 2      # d, i
+    assert cov['aged_out'] == 2                   # e, f
+    assert cov['aged_out_collected_share'] == 0.5
+
+    # A tier with no videos reports zeros and no share, not a fake 1.0.
+    empty = daily.comment_coverage(con, cfg, tier=1)
+    assert empty['discovered'] == 0 and empty['aged_out_collected_share'] is None
+
+
+def test_aged_out_rises_when_a_tier0_video_leaves_the_window_unharvested(tmp_path):
+    """
+    The 2026-10-15 case.
+
+    The old figure counted only videos published inside the window, and a
+    video is expired only after it leaves the window, so it read 1.0 on every
+    run while most tier-0 videos aged out unharvested.
+    """
+    con, gov, yt = fresh(tmp_path / "t.db", tiers=(0, 0, 0), quota_after=0)
+    cfg = json.loads(json.dumps(CFG))
+    cfg['collect_tiers'] = [0]
+    cfg['schedule']['comment_tracking_days'] = {'0': 30}
+
+    con.execute("INSERT INTO videos (video_id, channel_id, published_at, "
+                "comments_state, comment_pages_fetched) VALUES (?, ?, ?, 'done', 1)",
+                ('harvested', CH[0], daily._iso_days_ago(40)))
+    con.execute("INSERT INTO videos (video_id, channel_id, published_at, "
+                "comments_state, comment_pages_fetched) VALUES (?, ?, ?, 'pending', 0)",
+                ('missed', CH[0], daily._iso_days_ago(29)))
+    con.commit()
+
+    before = daily.comment_coverage(con, cfg, tier=0)
+    assert before['aged_out'] == 0 and before['in_window'] == 1
+
+    # Two days pass with no comment fetched: the fixture client refuses every
+    # call, so harvest_comments can only expire, never fetch.
+    con.execute("UPDATE videos SET published_at = ? WHERE video_id = 'missed'",
+                (daily._iso_days_ago(31),))
+    con.commit()
+    result = daily.harvest_comments(con, yt, cfg, "run-age")
+
+    assert result['expired'] == 1
+    after = result['coverage']['tier0']
+    assert after['aged_out'] == before['aged_out'] + 1
+    assert after['aged_out_collected_share'] == 0.5
+
+    note = con.execute("SELECT note FROM run_log WHERE run_id = 'run-age'"
+                       ).fetchone()[0]
+    assert 't0 discovered=2 in_window=0 collected=1 aged_out=1 ' \
+           'aged_out_collected_share=0.5' in note
+    assert 'coverage 1.0' not in note and 'share=1.0' not in note
+
+    # What the replaced metric saw: expired videos inside the window. There
+    # are none, by construction, which is why it could never fall below 1.0.
+    assert con.execute(
+        "SELECT COUNT(*) FROM videos WHERE comments_state = 'expired' "
+        "AND published_at >= ?", (daily._iso_days_ago(30),)).fetchone()[0] == 0
 
 
 def test_cadence_uses_pacific_dates_not_elapsed_hours():
@@ -1988,6 +2052,169 @@ def test_healthcheck_reports_each_backup_state(tmp_path, monkeypatch):
 
     hc.BACKUP_LOG = str(tmp_path / "gone.log")
     assert any('No usable backup verdict' in p for p in hc.checks(db_with_run()))
+
+
+# ---------------------------------------------------------------------------
+# Stage completeness: a crashed stage writes no row
+# ---------------------------------------------------------------------------
+
+from datetime import datetime as _dt                                 # noqa: E402
+
+# 2026-10-19 13:00 Rome (CEST, UTC+2): after the run's expected finish, so the
+# expected run day is 10-19 itself.
+HC_NOW = _dt(2026, 10, 19, 11, 0, 0)
+RUN_START = '2026-10-19T07:18:01.500000'
+RUN_END = '2026-10-19T07:49:40.700000'
+FULL_RUN = (
+    ('resolve_channels', 86, 4265, '4281 queued, 16 unresolved due=4281'),
+    ('discover_uploads', 1782, 7253, '1734/2143 due channels scanned due=2143'),
+    ('refresh_videos', 1069, 53293, '360576 queued, 157 unavailable due=360576'),
+    ('harvest_comments', 3637, 85259, '2200/306862 videos, 11208 expired, '
+                                      't0 discovered=1 due=306862'),
+)
+
+
+def _hc_db(stages, run_id='r1', start=RUN_START, end=RUN_END):
+    import sqlite3 as sq
+    con = sq.connect(':memory:')
+    con.executescript(
+        "CREATE TABLE run_log(run_id TEXT,stage TEXT,started_at TEXT,"
+        "finished_at TEXT,calls INT,units_spent INT,items INT,note TEXT);"
+        "CREATE TABLE storage_ledger(day TEXT,location TEXT,bytes INT);")
+    _hc_add(con, stages, run_id, start, end)
+    return con
+
+
+def _hc_add(con, stages, run_id, start=RUN_START, end=RUN_END):
+    for stage, units, items, note in stages:
+        con.execute("INSERT INTO run_log VALUES (?,?,?,?,?,?,?,?)",
+                    (run_id, stage, start, end, units, units, items, note))
+    con.commit()
+
+
+def _stage_problems(hc, con, now=HC_NOW):
+    return [p for p in hc.checks(con, now=now) if 'Run day' in p or 'No run recorded' in p]
+
+
+@pytest.fixture
+def hc(tmp_path):
+    module = _hc()
+    module.DATA_MOUNT = str(tmp_path)
+    module.BACKUP_LOG = str(_backup_log(tmp_path, '2026-10-19T01:34:27Z', 'ok'))
+    return module
+
+
+def test_expected_run_day_switches_at_noon_rome(hc):
+    from datetime import date
+    # 09:59 UTC = 11:59 CEST: today's run is not yet judged.
+    assert hc.expected_run_day(_dt(2026, 10, 19, 9, 59)) == date(2026, 10, 18)
+    assert hc.expected_run_day(_dt(2026, 10, 19, 10, 0)) == date(2026, 10, 19)
+    # Winter time (CET, UTC+1): noon Rome is 11:00 UTC.
+    assert hc.expected_run_day(_dt(2026, 12, 1, 10, 59)) == date(2026, 11, 30)
+    assert hc.expected_run_day(_dt(2026, 12, 1, 11, 0)) == date(2026, 12, 1)
+
+
+def test_all_stages_present_raises_no_stage_alert(hc):
+    assert _stage_problems(hc, _hc_db(FULL_RUN)) == []
+
+
+def test_crash_mid_stage_writes_no_row_and_alerts(hc):
+    """The 2026-09-29 shape: refresh_videos died, harvest_comments never ran."""
+    con = _hc_db(FULL_RUN[:2])
+    problems = _stage_problems(hc, con)
+    assert len(problems) == 1
+    assert 'refresh_videos, harvest_comments' in problems[0]
+    assert 'r1' in problems[0]
+
+
+def test_crash_on_a_day_with_no_new_videos_still_alerts(hc):
+    """
+    The case the old rules missed.
+
+    discover_uploads found nothing new, so "harvest 0 while discovery > 0"
+    cannot fire, and the zero-units rule reads only rows that exist. Only the
+    absence of rows shows the crash.
+    """
+    quiet = (FULL_RUN[0],
+             ('discover_uploads', 1782, 0, '1734/2143 due channels scanned due=2143'))
+    problems = _stage_problems(hc, _hc_db(quiet))
+    assert len(problems) == 1
+    assert 'no run_log row for refresh_videos, harvest_comments' in problems[0]
+    # And the pre-existing rules really are silent on it.
+    others = [p for p in hc.checks(_hc_db(quiet), now=HC_NOW)
+              if p not in problems]
+    assert others == []
+
+
+def test_quiet_day_with_every_stage_run_does_not_alert(hc):
+    """No new videos is a legitimate day, not a failure."""
+    quiet = list(FULL_RUN)
+    quiet[1] = ('discover_uploads', 1782, 0, '1734/2143 due channels scanned due=2143')
+    assert _stage_problems(hc, _hc_db(quiet)) == []
+
+
+def test_zero_output_with_due_work_alerts(hc):
+    idle = list(FULL_RUN)
+    idle[2] = ('refresh_videos', 1069, 0, '360576 queued, 0 unavailable due=360576')
+    problems = _stage_problems(hc, _hc_db(idle))
+    assert problems == ['Run day 2026-10-19: stage refresh_videos started with '
+                        '360576 due but produced 0 output.']
+
+    # Discovery's output is channels scanned, not new videos.
+    stuck = list(FULL_RUN)
+    stuck[1] = ('discover_uploads', 0, 0, '0/2143 due channels scanned due=2143')
+    assert any('discover_uploads started with 2143 due' in p
+               for p in _stage_problems(hc, _hc_db(stuck)))
+
+
+def test_zero_output_with_nothing_due_does_not_alert(hc):
+    idle = list(FULL_RUN)
+    idle[0] = ('resolve_channels', 0, 0, '0 queued, 0 unresolved due=0')
+    assert _stage_problems(hc, _hc_db(idle)) == []
+
+
+def test_no_run_at_all_on_the_expected_day_alerts(hc):
+    """Yesterday's run finished 27 h ago: inside the 36 h staleness rule."""
+    con = _hc_db(FULL_RUN, start='2026-10-18T07:18:01', end='2026-10-18T07:54:48')
+    problems = _stage_problems(hc, con)
+    assert len(problems) == 1 and 'No run recorded for 2026-10-19' in problems[0]
+    assert not any('h ago' in p for p in hc.checks(con, now=HC_NOW))
+
+
+def test_rerun_of_missing_stages_completes_the_day(hc):
+    con = _hc_db(FULL_RUN[:2], run_id='crashed')
+    _hc_add(con, FULL_RUN[2:], 'rerun', start='2026-10-19T09:00:00',
+            end='2026-10-19T09:20:00')
+    assert _stage_problems(hc, con) == []
+
+
+def test_stage_check_uses_the_rome_day_not_the_utc_day(hc):
+    # 22:30 UTC on 10-18 is 00:30 Rome on 10-19: it belongs to the 10-19 run day.
+    con = _hc_db(FULL_RUN, start='2026-10-18T22:30:00', end='2026-10-18T23:00:00')
+    assert _stage_problems(hc, con) == []
+
+
+def test_dry_run_prints_the_verdict_and_sends_no_mail(hc, tmp_path, monkeypatch, capsys):
+    db = tmp_path / "hc.db"
+    import sqlite3 as sq
+    src = _hc_db(FULL_RUN[:2])
+    dst = sq.connect(str(db))
+    src.backup(dst)
+    dst.close()
+
+    hc.DB = str(db)
+    monkeypatch.setattr(hc, 'utcnow_dt', lambda: HC_NOW)
+
+    def no_mail():
+        raise AssertionError("--dry-run must not load notify")
+    monkeypatch.setattr(hc, 'load_notify', no_mail)
+    monkeypatch.setattr(sys, 'argv', ['healthcheck.py', '--dry-run'])
+
+    assert hc.main() == 1
+    err = capsys.readouterr().err
+    assert 'healthcheck FAILED' in err
+    assert 'no run_log row for refresh_videos, harvest_comments' in err
+    assert '(--dry-run: no mail sent)' in err
 
 
 # ---------------------------------------------------------------------------

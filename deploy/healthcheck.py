@@ -15,8 +15,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -39,6 +40,26 @@ BACKUP_LOG = os.environ.get(
     'YTMON_BACKUP_LOG',
     '/data/home/infosphere/youtube_monitoring/logs/backup.log')
 BACKUP_STALE_HOURS = 36
+
+# Every daily run writes one run_log row per stage, and only when the stage
+# finishes: a stage that crashes writes nothing. Completeness is therefore
+# checked by looking for the rows that should exist, not by reading the ones
+# that do.
+EXPECTED_STAGES = ('resolve_channels', 'discover_uploads',
+                   'refresh_videos', 'harvest_comments')
+# The run fires at 09:18 Europe/Rome and takes about 30 minutes. Before this
+# hour the healthcheck judges yesterday's run, so a dry run in the morning does
+# not report today's run as missing while it is still going.
+RUN_TZ = ZoneInfo('Europe/Rome')
+RUN_EXPECTED_BY = time(12, 0)
+# What a stage produced, as distinct from what it was given (due=). Discovery
+# legitimately finds 0 new videos on a quiet day, so its output is channels
+# scanned, not videos inserted; likewise harvest_comments counts videos
+# processed, not new comments.
+STAGE_OUTPUT_RE = {
+    'discover_uploads': re.compile(r'^(\d+)/\d+ due channels scanned'),
+    'harvest_comments': re.compile(r'^(\d+)/\d+ videos'),
+}
 
 
 def load_notify():
@@ -79,8 +100,88 @@ def backup_verdict(path: str = None) -> tuple:
     return None, 'no integrity_check line'
 
 
-def checks(con) -> list:
+def _to_run_tz(stamp: str) -> datetime:
+    """run_log timestamps are naive UTC ISO strings."""
+    return datetime.fromisoformat(stamp).replace(
+        tzinfo=timezone.utc).astimezone(RUN_TZ)
+
+
+def expected_run_day(now_utc: datetime) -> date:
+    """The most recent Rome day whose daily run should have finished by now."""
+    local = now_utc.replace(tzinfo=timezone.utc).astimezone(RUN_TZ)
+    if local.time() >= RUN_EXPECTED_BY:
+        return local.date()
+    return local.date() - timedelta(days=1)
+
+
+def _stage_output(stage: str, items, note: str) -> int:
+    pattern = STAGE_OUTPUT_RE.get(stage)
+    if pattern:
+        match = pattern.search(note)
+        if match:
+            return int(match.group(1))
+    return items or 0
+
+
+def stage_completeness(con, day: date) -> list:
+    """
+    Problems with the given Rome day's run: missing stages, idle stages.
+
+    Rows from every run that started that day are pooled, so a crashed run
+    followed by a manual re-run of the missing stages counts as complete.
+    """
+    # A UTC window wide enough to contain the whole Rome day; filtered exactly
+    # below.
+    lo = (datetime.combine(day, time.min) - timedelta(days=1)).isoformat()
+    hi = (datetime.combine(day, time.max) + timedelta(days=1)).isoformat()
+    rows = [r for r in con.execute("""
+                SELECT run_id, stage, started_at, finished_at, items,
+                       COALESCE(note, '')
+                  FROM run_log
+                 WHERE started_at >= ? AND started_at <= ?""", (lo, hi))
+            if _to_run_tz(r[2]).date() == day]
+
+    if not rows:
+        return [f"No run recorded for {day} (Europe/Rome): none of "
+                f"{', '.join(EXPECTED_STAGES)} wrote a run_log row. The cron "
+                f"may not have fired, the lock may have been held, or the run "
+                f"died before its first stage finished."]
+
     problems = []
+    finished = {r[1] for r in rows if r[3]}
+    missing = [s for s in EXPECTED_STAGES if s not in finished]
+    if missing:
+        run_ids = ', '.join(sorted({r[0] for r in rows}))
+        problems.append(
+            f"Run day {day} (run {run_ids}): no run_log row for "
+            f"{', '.join(missing)}. A stage that crashes writes nothing, so "
+            f"the run probably died in or before {missing[0]}.")
+
+    # Best effort per stage across the day's runs: an idle re-run after a
+    # productive one is not a failure.
+    best = {}
+    for _, stage, _, fin, items, note in rows:
+        if not fin:
+            continue
+        match = re.search(r'due=(\d+)', note)
+        due = int(match.group(1)) if match else 0
+        out = _stage_output(stage, items, note)
+        prev_due, prev_out = best.get(stage, (0, 0))
+        best[stage] = (max(prev_due, due), max(prev_out, out))
+    for stage in EXPECTED_STAGES:
+        due, out = best.get(stage, (0, 0))
+        if due > 0 and out == 0:
+            problems.append(
+                f"Run day {day}: stage {stage} started with {due} due but "
+                f"produced 0 output.")
+    return problems
+
+
+def checks(con, now: datetime = None) -> list:
+    problems = []
+    now = now or utcnow_dt()
+
+    problems += stage_completeness(con, expected_run_day(now))
 
     last = con.execute("""
         SELECT run_id, MAX(finished_at) FROM run_log
@@ -91,7 +192,7 @@ def checks(con) -> list:
         return problems
 
     run_id, finished = last
-    age = utcnow_dt() - datetime.fromisoformat(finished)
+    age = now - datetime.fromisoformat(finished)
     if age > timedelta(hours=STALE_HOURS):
         problems.append(
             f"Last run finished {age.total_seconds() / 3600:.1f}h ago "
@@ -149,7 +250,7 @@ def checks(con) -> list:
             f"Last backup integrity_check returned {result!r} at {when.isoformat()}, "
             f"not 'ok'.")
     else:
-        age_h = (utcnow_dt() - when).total_seconds() / 3600
+        age_h = (now - when).total_seconds() / 3600
         if age_h > BACKUP_STALE_HOURS:
             problems.append(
                 f"Last backup integrity_check is {age_h:.1f}h old "
