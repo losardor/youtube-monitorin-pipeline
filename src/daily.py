@@ -707,33 +707,70 @@ def expire_stale_pending(con, cfg: dict) -> int:
     return total
 
 
-def coverage_within_window(con, cfg: dict, tier: int = 0) -> dict:
-    """
-    Share of a tier's videos reached inside their tracking window.
+# Terminal states that say nothing about coverage: the video could not be
+# collected (comments off, video gone) or was parked by decision. Counting
+# them as aged out would charge the pipeline for misses it could not avoid.
+_UNCOLLECTABLE = ('disabled', 'unavailable', COMMENT_STATE_DEFERRED)
 
-    The coverage metric: of the videos published within the window that have
-    reached a terminal state, how many were actually harvested rather than
-    expired. Disabled and unavailable videos are excluded -- they were not
-    missed, they were uncollectable.
+
+def comment_coverage(con, cfg: dict, tier: int = 0) -> dict:
+    """
+    Per-tier comment coverage, measured on videos that have left the window.
+
+    The figure this replaces (coverage_within_window) counted only videos
+    published inside the tracking window. A video is expired only once it
+    ages *out* of that window, so its expired count was always 0 and its
+    coverage always 1.0, however many videos were missed.
+
+    Coverage can only be judged once a video's chance has passed, so the share
+    here is taken over videos older than the tier's comment_tracking_days:
+
+      discovered      every video known for the tier
+      in_window       published within the tier's tracking window
+      collected       at least one completed comment fetch: state 'done', or
+                      comment pages fetched (a pending video part-way through,
+                      or one later found unavailable)
+      aged_out        past the window with no completed fetch, excluding
+                      disabled / unavailable / deferred videos
+      aged_out_collected_share
+                      collected / (collected + aged_out) over videos past the
+                      window; None while no video has left the window
     """
     days = _per_tier(cfg['schedule']['comment_tracking_days'], tier, 7)
-    row = con.execute("""
+    uncollectable = ', '.join(f"'{s}'" for s in _UNCOLLECTABLE)
+    collected = ("(v.comments_state = 'done' "
+                 "OR COALESCE(v.comment_pages_fetched, 0) > 0)")
+    row = con.execute(f"""
         SELECT
-          SUM(CASE WHEN v.comments_state = 'done'    THEN 1 ELSE 0 END) AS done,
-          SUM(CASE WHEN v.comments_state = 'expired' THEN 1 ELSE 0 END) AS expired,
-          SUM(CASE WHEN v.comments_state = 'pending' THEN 1 ELSE 0 END) AS pending
+          COUNT(*),
+          SUM(v.published_at >= :cutoff),
+          SUM({collected}),
+          SUM(v.published_at < :cutoff AND {collected}),
+          SUM(v.published_at < :cutoff AND NOT {collected}
+              AND COALESCE(v.comments_state, '') NOT IN ({uncollectable}))
           FROM videos v
           LEFT JOIN channels c ON c.channel_id = v.channel_id
-         WHERE COALESCE(c.tier, 0) = ?
-           AND v.published_at >= ?
-    """, (tier, _iso_days_ago(days))).fetchone()
-    done, expired, pending = (row[0] or 0), (row[1] or 0), (row[2] or 0)
-    settled = done + expired
+         WHERE COALESCE(c.tier, 0) = :tier
+    """, {'tier': tier, 'cutoff': _iso_days_ago(days)}).fetchone()
+    discovered, in_window, n_collected, collected_past, aged_out = (
+        (x or 0) for x in row)
+    settled = collected_past + aged_out
     return {
         'tier': tier, 'window_days': days,
-        'done': done, 'expired': expired, 'pending': pending,
-        'coverage': round(done / settled, 4) if settled else None,
+        'discovered': discovered, 'in_window': in_window,
+        'collected': n_collected, 'collected_past_window': collected_past,
+        'aged_out': aged_out,
+        'aged_out_collected_share':
+            round(collected_past / settled, 4) if settled else None,
     }
+
+
+def _coverage_note(covs: List[dict]) -> str:
+    return "; ".join(
+        f"t{c['tier']} discovered={c['discovered']} in_window={c['in_window']} "
+        f"collected={c['collected']} aged_out={c['aged_out']} "
+        f"aged_out_collected_share={c['aged_out_collected_share']}"
+        for c in covs)
 
 
 def harvest_comments(con, client, cfg: dict, run_id: str) -> dict:
@@ -823,13 +860,14 @@ def harvest_comments(con, client, cfg: dict, run_id: str) -> dict:
         con.commit()
         n_videos += 1
 
-    cov = coverage_within_window(con, cfg, tier=0)
+    covs = [comment_coverage(con, cfg, tier=t) for t in collect_tiers(cfg)]
     log_run(con, run_id, 'harvest_comments', started, budget, n_comments,
             f"{n_videos}/{len(queue)} videos, {expired} expired, "
-            f"tier0 coverage {cov['coverage']} due={len(queue)}")
+            f"{_coverage_note(covs)} due={len(queue)}")
     return {'queued': len(queue), 'videos_done': n_videos,
             'comments': n_comments, 'expired': expired,
-            'tier0_coverage': cov, 'units': budget.used, 'calls': budget.calls}
+            'coverage': {f"tier{c['tier']}": c for c in covs},
+            'units': budget.used, 'calls': budget.calls}
 
 
 # ---------------------------------------------------------------------------

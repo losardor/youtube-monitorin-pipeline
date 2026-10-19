@@ -1737,25 +1737,89 @@ def test_queue_orders_by_tier_then_recency_only(tmp_path):
     assert order.index('new_done') < order.index('old_pending')
 
 
-def test_coverage_metric_counts_settled_videos_only(tmp_path):
+def test_coverage_counts_per_tier_and_judges_only_aged_out_videos(tmp_path):
     con, gov, yt = fresh(tmp_path / "t.db", tiers=(0, 0, 0))
     cfg = json.loads(json.dumps(CFG))
     cfg['collect_tiers'] = [0, 1, 2]
     cfg['schedule']['comment_tracking_days'] = {'0': 30}
 
-    recent = daily._iso_days_ago(2)
-    for vid, state in (('a', 'done'), ('b', 'done'), ('c', 'expired'),
-                       ('d', 'pending'), ('e', 'disabled')):
+    recent, old = daily._iso_days_ago(2), daily._iso_days_ago(40)
+    for vid, pub, state, pages in (
+            ('a', recent, 'done', 1),
+            ('b', recent, 'pending', 2),      # part-way through: collected
+            ('c', recent, 'pending', 0),
+            ('d', old, 'done', 3),
+            ('e', old, 'expired', 0),
+            ('f', old, 'expired', 0),
+            ('g', old, 'disabled', 0),        # uncollectable: not a miss
+            ('h', old, 'deferred', 0),        # parked by decision: not a miss
+            ('i', old, 'unavailable', 1)):    # fetched, then went away
         con.execute("INSERT INTO videos (video_id, channel_id, published_at, "
-                    "comments_state) VALUES (?, ?, ?, ?)",
-                    (vid, CH[0], recent, state))
+                    "comments_state, comment_pages_fetched) VALUES (?, ?, ?, ?, ?)",
+                    (vid, CH[0], pub, state, pages))
     con.commit()
 
-    cov = daily.coverage_within_window(con, cfg, tier=0)
-    # 2 done of 3 settled (done + expired); pending is not settled yet and
-    # disabled was never collectable.
-    assert cov['done'] == 2 and cov['expired'] == 1 and cov['pending'] == 1
-    assert cov['coverage'] == round(2 / 3, 4)
+    cov = daily.comment_coverage(con, cfg, tier=0)
+    assert cov['window_days'] == 30
+    assert cov['discovered'] == 9
+    assert cov['in_window'] == 3
+    assert cov['collected'] == 4                  # a, b, d, i
+    assert cov['collected_past_window'] == 2      # d, i
+    assert cov['aged_out'] == 2                   # e, f
+    assert cov['aged_out_collected_share'] == 0.5
+
+    # A tier with no videos reports zeros and no share, not a fake 1.0.
+    empty = daily.comment_coverage(con, cfg, tier=1)
+    assert empty['discovered'] == 0 and empty['aged_out_collected_share'] is None
+
+
+def test_aged_out_rises_when_a_tier0_video_leaves_the_window_unharvested(tmp_path):
+    """
+    The 2026-10-15 case.
+
+    The old figure counted only videos published inside the window, and a
+    video is expired only after it leaves the window, so it read 1.0 on every
+    run while most tier-0 videos aged out unharvested.
+    """
+    con, gov, yt = fresh(tmp_path / "t.db", tiers=(0, 0, 0), quota_after=0)
+    cfg = json.loads(json.dumps(CFG))
+    cfg['collect_tiers'] = [0]
+    cfg['schedule']['comment_tracking_days'] = {'0': 30}
+
+    con.execute("INSERT INTO videos (video_id, channel_id, published_at, "
+                "comments_state, comment_pages_fetched) VALUES (?, ?, ?, 'done', 1)",
+                ('harvested', CH[0], daily._iso_days_ago(40)))
+    con.execute("INSERT INTO videos (video_id, channel_id, published_at, "
+                "comments_state, comment_pages_fetched) VALUES (?, ?, ?, 'pending', 0)",
+                ('missed', CH[0], daily._iso_days_ago(29)))
+    con.commit()
+
+    before = daily.comment_coverage(con, cfg, tier=0)
+    assert before['aged_out'] == 0 and before['in_window'] == 1
+
+    # Two days pass with no comment fetched: the fixture client refuses every
+    # call, so harvest_comments can only expire, never fetch.
+    con.execute("UPDATE videos SET published_at = ? WHERE video_id = 'missed'",
+                (daily._iso_days_ago(31),))
+    con.commit()
+    result = daily.harvest_comments(con, yt, cfg, "run-age")
+
+    assert result['expired'] == 1
+    after = result['coverage']['tier0']
+    assert after['aged_out'] == before['aged_out'] + 1
+    assert after['aged_out_collected_share'] == 0.5
+
+    note = con.execute("SELECT note FROM run_log WHERE run_id = 'run-age'"
+                       ).fetchone()[0]
+    assert 't0 discovered=2 in_window=0 collected=1 aged_out=1 ' \
+           'aged_out_collected_share=0.5' in note
+    assert 'coverage 1.0' not in note and 'share=1.0' not in note
+
+    # What the replaced metric saw: expired videos inside the window. There
+    # are none, by construction, which is why it could never fall below 1.0.
+    assert con.execute(
+        "SELECT COUNT(*) FROM videos WHERE comments_state = 'expired' "
+        "AND published_at >= ?", (daily._iso_days_ago(30),)).fetchone()[0] == 0
 
 
 def test_cadence_uses_pacific_dates_not_elapsed_hours():
