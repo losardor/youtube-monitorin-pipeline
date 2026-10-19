@@ -400,6 +400,41 @@ on the same inode, so they will contend on Linux, but **this needs confirming on
 
 ---
 
+## 2026-09-29: Daily run crashed in refresh_videos (FOREIGN KEY constraint failed); cause unknown
+
+Written 2026-10-19, after the fact. First reported in `docs/reports/cluster_status_2026-09-30.md` §3; facts below were re-read from the cluster on 2026-10-19.
+
+### What happened
+Run `49be205e2f35`, the 09:18 Rome cron run on build `4f031de`, Pacific day 2026-09-29. `resolve_channels` (86 units, 4,271 resolved) and `discover_uploads` (1,740 units, 1,683 channels scanned, 8,412 new videos) finished and wrote their `run_log` rows. `refresh_videos` started at 09:33:37 and the process died in it (`logs/pipeline.log` lines 1659–1675):
+
+```
+2026-09-29 09:33:37,104 [INFO] src.daily: stage videos starting
+Traceback (most recent call last):
+  ...
+  File "/data/home/infosphere/youtube_monitoring/src/daily.py", line 520, in refresh_videos
+    con.execute("""
+sqlite3.IntegrityError: FOREIGN KEY constraint failed
+```
+
+Line 520 is the `UPDATE videos SET channel_id = COALESCE(?, channel_id), ...` fed from a `videos.list` response. The only foreign key on `videos` is `channel_id → channels(channel_id)`.
+
+### What was and was not recorded
+- `refresh_videos` and `harvest_comments` wrote no `run_log` row; no comments were harvested that day. `logs/run.jsonl` has no report for the run.
+- `quota_ledger` for 2026-09-29: channels 86, playlistItems 1,740, **videos 413** — 2,239 units against 1,826 in `run_log`. The 413 `videos` units were spent by the crashed stage and appear in no `run_log` row.
+- `refresh_videos` commits once per 50-video batch, so batches before the failing one persisted; the failing batch was lost.
+- The 2026-09-29 12:46 healthcheck alerted (`alerts.log` line 979) only because `harvest_comments` recorded 0 comments while discovery found 8,412. On a day with no new videos the same crash would not have alerted.
+
+### Cause
+**Unknown.** The video, and the `channelId` the API returned for it, were not identified, and the batch that failed was not reconstructed. No cause has been verified.
+
+### Recurrence
+None observed through 2026-10-19: `FOREIGN KEY` appears once in `logs/pipeline.log` (line 1675), and every run from 09-30 to 10-19 wrote all four stage rows. The code path is unchanged in the deployed build, so it can recur.
+
+### Follow-up
+Branch `feat/coverage-stage-alerts` adds a healthcheck rule that alerts on a missing stage row for the expected run day, whatever discovery found. Not deployed.
+
+---
+
 ## 2026-09-22: Cluster status check, day 6 of the daily series; Gate 3 at 5 of 6
 
 Read-only inspection of infosphereVM by CC; full report in `docs/reports/cluster_status_2026-09-22.md`. Deployed `deploy/VERSION` was 2f34fbc, the `production` tip (`feat/post-gate3` merged as b941df2, three LOGBOOK-only commits after it); the 09-17 and 09-18 runs were on 93debfa, the 09-19 to 09-22 runs on the current build.
