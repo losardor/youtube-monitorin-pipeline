@@ -3,6 +3,9 @@
 # (Gmail SMTP, ~/.taiwa_notify_secrets), one thread per Pacific day.
 #
 # Alerts when any of these holds:
+#   - the expected run day (today after 12:00 Rome, else yesterday) is missing
+#     a run_log row for any of the four stages -- a crashed stage writes none
+#   - a stage that day started with due > 0 and produced 0 output
 #   - no run_log row finished in the last 36 hours
 #   - the last run spent 0 units
 #   - harvest_comments logged 0 items while discover_uploads logged > 0 new videos

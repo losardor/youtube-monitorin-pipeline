@@ -188,6 +188,13 @@ is the API declining to serve, not serving an error.
 
 Alerts when any of these holds:
 
+- the expected run day (today in Rome after 12:00, otherwise yesterday) lacks
+  a `run_log` row for any of `resolve_channels`, `discover_uploads`,
+  `refresh_videos`, `harvest_comments`. A crashed stage writes no row, so
+  this looks for absence; rows from all runs that day are pooled, so a manual
+  re-run of the missing stages clears it;
+- a stage that day started with `due=` > 0 and produced 0 output (channels
+  scanned for discovery, videos processed for comments, `items` otherwise);
 - no `run_log` row finished in the last 36 hours;
 - the last run spent 0 units;
 - `harvest_comments` logged 0 items while `discover_uploads` logged > 0;
