@@ -484,7 +484,7 @@ def refresh_videos(con, client, cfg: dict, run_id: str) -> dict:
     todo = [r[0] for r in rows]
 
     now = utcnow()
-    got, gone = 0, 0
+    got, gone, moved, skipped = 0, 0, 0, 0
 
     for batch in _chunks(todo, 50):
         if not budget.ok():
@@ -517,7 +517,81 @@ def refresh_videos(con, client, cfg: dict, run_id: str) -> dict:
             like_count = _int(st.get('likeCount'))
             comment_count = _int(st.get('commentCount'))
 
-            con.execute("""
+            # Write the API's channelId only when it names a channel we hold.
+            # A video that moved to a channel outside the frame keeps the
+            # channel we found it under, and the move is recorded.
+            api_channel = sn.get('channelId')
+            if api_channel and not _channel_known(con, api_channel):
+                _record_channel_move(con, vid, api_channel, now)
+                api_channel = None
+                moved += 1
+
+            # Any other integrity failure costs this one video (it stays due
+            # and is retried next run), not the stage and the comment harvest
+            # queued behind it. The savepoint nests inside the batch's
+            # transaction; opened outside one, its RELEASE would commit per
+            # video instead of once per batch.
+            if not con.in_transaction:
+                con.execute("BEGIN")
+            con.execute("SAVEPOINT refresh_video")
+            try:
+                _write_video_refresh(con, vid, item, api_channel, duration_seconds,
+                                     view_count, like_count, comment_count, now)
+            except sqlite3.IntegrityError as e:
+                con.execute("ROLLBACK TO refresh_video")
+                con.execute("RELEASE refresh_video")
+                logger.error(f"video {vid}: refresh skipped, {e}")
+                skipped += 1
+                continue
+            con.execute("RELEASE refresh_video")
+            got += 1
+
+        for vid in set(batch) - returned:
+            con.execute(
+                "UPDATE videos SET comments_state = 'unavailable', last_stats_at = ? "
+                "WHERE video_id = ?", (now, vid))
+            gone += 1
+        con.commit()
+
+    note = f"{len(todo)} queued, {gone} unavailable"
+    if moved:
+        note += f", {moved} moved off-frame"
+    if skipped:
+        note += f", {skipped} skipped on integrity error"
+    log_run(con, run_id, 'refresh_videos', started, budget, got,
+            f"{note} due={len(todo)}")
+    return {'queued': len(todo), 'refreshed': got, 'unavailable': gone,
+            'moved_off_frame': moved, 'skipped': skipped,
+            'units': budget.used, 'calls': budget.calls}
+
+
+def _channel_known(con, channel_id: str) -> bool:
+    return con.execute("SELECT 1 FROM channels WHERE channel_id = ?",
+                       (channel_id,)).fetchone() is not None
+
+
+def _record_channel_move(con, video_id: str, new_channel: str, now: str) -> None:
+    """Log and record a video whose API channelId is outside the frame."""
+    row = con.execute("SELECT channel_id FROM videos WHERE video_id = ?",
+                      (video_id,)).fetchone()
+    old_channel = row[0] if row else None
+    logger.warning(f"video {video_id}: videos.list channelId {new_channel} is not "
+                   f"in channels; keeping {old_channel}")
+    con.execute("""
+        INSERT INTO video_channel_moves (video_id, old_channel_id, new_channel_id,
+                                         first_seen_at, last_seen_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (video_id, new_channel_id)
+        DO UPDATE SET last_seen_at = excluded.last_seen_at
+    """, (video_id, old_channel, new_channel, now, now))
+
+
+def _write_video_refresh(con, vid, item, channel_id, duration_seconds,
+                         view_count, like_count, comment_count, now) -> None:
+    """The metadata update and the statistics snapshot for one video."""
+    sn = item.get('snippet', {})
+    cd = item.get('contentDetails', {})
+    con.execute("""
                 UPDATE videos
                    SET channel_id = COALESCE(?, channel_id),
                        title = ?, description = ?, published_at = ?,
@@ -530,7 +604,7 @@ def refresh_videos(con, client, cfg: dict, run_id: str) -> dict:
                        last_stats_at = ?, collected_at = COALESCE(collected_at, ?)
                  WHERE video_id = ?
             """, (
-                sn.get('channelId'), sn.get('title'), sn.get('description'),
+                channel_id, sn.get('title'), sn.get('description'),
                 sn.get('publishedAt'), cd.get('duration'), duration_seconds,
                 sn.get('categoryId'), sn.get('defaultLanguage'),
                 sn.get('defaultAudioLanguage'),
@@ -543,24 +617,11 @@ def refresh_videos(con, client, cfg: dict, run_id: str) -> dict:
                 now, now, vid,
             ))
 
-            con.execute("""
+    con.execute("""
                 INSERT OR IGNORE INTO video_snapshots (
                     video_id, observed_at, view_count, like_count, comment_count
                 ) VALUES (?, ?, ?, ?, ?)
             """, (vid, now, view_count, like_count, comment_count))
-            got += 1
-
-        for vid in set(batch) - returned:
-            con.execute(
-                "UPDATE videos SET comments_state = 'unavailable', last_stats_at = ? "
-                "WHERE video_id = ?", (now, vid))
-            gone += 1
-        con.commit()
-
-    log_run(con, run_id, 'refresh_videos', started, budget, got,
-            f"{len(todo)} queued, {gone} unavailable due={len(todo)}")
-    return {'queued': len(todo), 'refreshed': got, 'unavailable': gone,
-            'units': budget.used, 'calls': budget.calls}
 
 
 # ---------------------------------------------------------------------------

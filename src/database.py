@@ -278,6 +278,23 @@ class Database:
                 )
             """)
 
+            # A video whose videos.list channelId names a channel outside the
+            # frame. refresh_videos keeps the stored channel_id (the channel in
+            # whose uploads discovery found it) and records the move here,
+            # instead of writing a channel_id with no parent row: that write
+            # failed the foreign key and stopped the daily runs of
+            # 2026-11-21..26 (wjdUbeqWWto, The Wall Street Journal -> WSJ News).
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS video_channel_moves (
+                    video_id       TEXT NOT NULL,
+                    old_channel_id TEXT,
+                    new_channel_id TEXT NOT NULL,
+                    first_seen_at  TEXT NOT NULL,
+                    last_seen_at   TEXT NOT NULL,
+                    PRIMARY KEY (video_id, new_channel_id)
+                )
+            """)
+
             # Columns added to pre-existing tables. Guarded so an old database
             # upgrades in place and a new one is a no-op.
             self._add_missing_columns('channels', {
