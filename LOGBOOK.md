@@ -400,7 +400,51 @@ on the same inode, so they will contend on Linux, but **this needs confirming on
 
 ---
 
-## 2026-09-29: Daily run crashed in refresh_videos (FOREIGN KEY constraint failed); cause unknown
+## 2026-11-27: refresh_videos FOREIGN KEY crash, 2026-11-21..26: a video moved off-frame; fixed and deployed as `dcebf9e`
+
+### What happened
+Six consecutive cron runs died in `refresh_videos` with `sqlite3.IntegrityError: FOREIGN KEY constraint failed` at `src/daily.py:520`, so `harvest_comments` never started and wrote no `run_log` row: `e3eea1986f64` (11-21), `1b8e30a333bd` (11-22), `f971346c5788` (11-23), `602e976682de` (11-24), `191fc611bfa3` (11-25), `f17e93921bff` (11-26). Last good run before them `20089dd1799a` (11-20, 43,706 comments). The 11-27 cron run `e6ef666f3da7` on the unfixed build completed (28,902 comments) only because the 1,083-unit refresh budget ran out before the queue reached the bad batch; the video stays due until 2026-12-20, so the crash would have recurred.
+
+### Cause
+Video **`wjdUbeqWWto`** ("Anthropic Goes Public With $1.8T Valuation…", published 2026-11-20T02:15:25Z) was discovered in The Wall Street Journal's uploads (`UCK7tptUDHh-RYDsdxO1-5QQ`) and refreshed cleanly on 11-20 08:34 UTC. From 11-21, `videos.list` reports it under **WSJ News, `UCMliswJ7oukCeW35GSayhRA`**, which is not in `channels`. The UPDATE sets `channel_id = COALESCE(<snippet.channelId>, channel_id)`, and `videos.channel_id → channels(channel_id)` refused it. The failing batch was never committed, so the video stayed due and was hit again every day, at a different position (`videos` ledger: 330, 173, 487, 165, 780, 388 units on 11-21..26) as each day's discoveries moved it in the queue.
+
+Found read-only on copies (`gdelt-server:/data/home/infosphere/ytmon_scratch_20261127/`): each night's 03:34 backup holds the queue left by the previous day's crash, its first 50 rows (stage query, stage start time) being the failing batch. The six failing batches of 11-21..26 share exactly six videos; five still belong to their stored channels on their public watch pages, `wjdUbeqWWto` does not. Confirmed through the API by the first run on the fix (below), which logged `videos.list channelId UCMliswJ7oukCeW35GSayhRA is not in channels`.
+
+```sql
+SELECT video_id, channel_id, last_stats_at FROM videos WHERE video_id = 'wjdUbeqWWto';
+-- wjdUbeqWWto | UCK7tptUDHh-RYDsdxO1-5QQ | 2026-11-20T08:34:05.461527
+SELECT COUNT(*) FROM channels WHERE channel_id = 'UCMliswJ7oukCeW35GSayhRA';   -- 0
+```
+
+The 2026-09-29 crash had the same cause (`6tC7eEvy_QI`, CBC → Murdoch Mysteries; see the update in that entry). No partial fix existed: the 19 Oct work found no cause and its alert was never deployed (also there).
+
+### Fix: `dcebf9e` on `fix/refresh-videos-channel-move`, merged into `production`
+- An API `channelId` that names no channel in `channels` is not written: the video keeps the channel it was discovered under, a warning is logged, and the move is recorded in the new table `video_channel_moves (video_id, old_channel_id, new_channel_id, first_seen_at, last_seen_at)`. The `run_log` note gains `N moved off-frame` before `due=`. A move to a channel inside the frame is still written.
+- Any other `IntegrityError` is caught per video in a savepoint nested in the batch transaction: that video stays due, the stage and the comment harvest continue (`N skipped on integrity error`).
+- Tests: the 11-21 shape fails on `4f031de` and passes; an end-to-end run reaches `harvest_comments`; one commit per batch, not per video. Replayed on a copy of the 11-27 backup as of the 11-26 stage start with a stub client (no API): `4f031de` crashes on the first batch, `dcebf9e` refreshes 1,500 videos in 30 batches and records the move.
+- Deployed with it: the stage-completeness alert and coverage metric of `8b3b153`, and the two date tests pinned (see the 2026-09-29 entry), so 180 tests pass at any hour (185 in the live tree).
+
+### Deployment, 2026-11-27
+- 15:41 Rome: fresh backup `gdelt-server:/data/ytmon/backups/predeploy_20261127.db` via the SQLite backup API, `integrity_check: ok`, sha256 `f298316d355b18c169f967d1bdf42791a63be055964d5fa3b85af9d3f2001ff1`; 1,095,765 videos, 3,720,614 comments. Not on the NAS; delete once a post-deploy nightly backup has verified.
+- 15:42: under the ytmon lock, 7 files changed since `4f031de` installed (each first checked identical to `4f031de`; old files in `ytmon_deploy_backups/20261127-dcebf9e/pre_files.tgz`), `deploy/VERSION` = `dcebf9e`. Live-tree pytest 185 passed, 1 skipped; `healthcheck.py --dry-run` OK. Schema change: `video_channel_moves` created on first connect (additive). No data repair: `wjdUbeqWWto` already has its stored channel.
+- 15:43–15:48: manual run `d39c050cf092`, approved, on the remaining Pacific-day budget: channels 1 unit; discovery 2; **refresh_videos 367 units, 18,299 refreshed, 51 unavailable, 1 moved off-frame, 0 skipped; harvest_comments 1,251 units, 939 videos, 18,662 comments, 3,600 expired**. Ledger for Pacific day 11-27: 8,165 of 9,000. No traceback. `video_channel_moves`: one row, `wjdUbeqWWto | UCK7tptUDHh-RYDsdxO1-5QQ → UCMliswJ7oukCeW35GSayhRA`. The 11-28 09:18 cron is the first scheduled run on the fix.
+
+### What was lost
+- **Comments, 11-21..26:** no harvest on six days. At the preceding days' rate (14,935 and 43,706 on 11-19/20) that is very roughly 90–250k comments not collected. The 11-27 cron run expired **85,367** videos whose comment window had closed against 12–14k on an ordinary day, about 72k videos that aged out unharvested during the outage. Under the 30-day retention rule they cannot be backfilled.
+- **Video statistics, 11-21..26:** no snapshots from the stage beyond the batches committed before each crash (about 2,300 batches in total, so about 115k refreshes against ~320k on six normal days). Time series for those days have a gap.
+- **Quota:** 2,323 `videos` units spent by the crashed stages appear in `quota_ledger` but in no `run_log` row.
+
+### Healthcheck
+The deployed healthcheck (`4f031de`) reported the 11-21 crash only as "discover_uploads found 24874 new videos but harvest_comments recorded 0 comments -- the comment stage may be failing silently". The `8b3b153` rule now deployed reports it, on the 11-21 copy, as "no run_log row for refresh_videos, harvest_comments. A stage that crashes writes nothing, so the run probably died in or before refresh_videos", and it does so whether or not discovery found anything.
+
+### Observed, not changed (out of scope today)
+- The new coverage metric shows tier 1 and tier 2 with **0 comments collected ever** (tier 1: 248,204 discovered, 209,330 aged out; tier 2: 28,760 / 27,760), and tier 0 aged-out collected share 0.249. This is the tier 1/2 comment-starvation question already open for the 1 Dec session.
+- The refresh budget (`share_videos`) is what decided whether the bad batch was reached: 1,083 units on 11-27, 367 in the manual run.
+- `due_by_date` compares `date(<naive UTC timestamp>)` with the Pacific date; at the 08:18 UTC cron hour they agree, but any run between 00:00 and 08:00 UTC sees channels as due a day late. Harmless for the cron; worth knowing for manual night runs and the NUC cutover.
+
+---
+
+## 2026-09-29: Daily run crashed in refresh_videos (FOREIGN KEY constraint failed); cause found 2026-11-27: a video moved off-frame
 
 Written 2026-10-19, after the fact. First reported in `docs/reports/cluster_status_2026-09-30.md` §3; facts below were re-read from the cluster on 2026-10-19.
 
@@ -427,11 +471,15 @@ Line 520 is the `UPDATE videos SET channel_id = COALESCE(?, channel_id), ...` fe
 ### Cause
 **Unknown.** The video, and the `channelId` the API returned for it, were not identified, and the batch that failed was not reconstructed. No cause has been verified.
 
+**Update 2026-11-27: same cause as the 2026-11-21..26 crashes (entry above), a video moved to a channel outside the frame.** Reconstructed from `video_snapshots`: every run writes all its snapshots with one `observed_at`, and 2026-09-29T07:33:37.483424 has 20,560 rows = 412 committed batches, so 413 `videos` units with the 413th failing. Rebuilding the 29 Sep queue (tiers 0–1, NULL first, `published_at DESC`, due = no snapshot or last snapshot older than one day inside the 30-day window) puts the last 29 Sep snapshot at index 20,723; the next 50 unsnapshotted videos are the failing batch. Their public watch pages were checked against the stored channel: one differs and names a channel not in `channels`, **`6tC7eEvy_QI`** ("Murdoch Mysteries Season 20 | Official Trailer"), discovered in CBC's uploads (`UC5ujvySyX2svDmsle_--dpA`), now owned by Murdoch Mysteries (`UCsekDcA2P5UWK5EZL8ayniw`). Its snapshots stop at 2026-09-27; it was never refreshed again and later expired. A second, `MwOYPBBLHKY`, is now private, which the stage handles as unavailable, not as a foreign-key failure. Strongly supported rather than verified: the 29 Sep API response itself is gone. Why it did not recur: from 09-30 the refresh budget ran out before the stale tail reached that video again, and it aged out of the window on 2026-10-21 — the same luck that let the 2026-11-27 cron run through.
+
 ### Recurrence
 None observed through 2026-10-19: `FOREIGN KEY` appears once in `logs/pipeline.log` (line 1675), and every run from 09-30 to 10-19 wrote all four stage rows. The code path is unchanged in the deployed build, so it can recur.
 
 ### Follow-up
 Branch `feat/coverage-stage-alerts` adds a healthcheck rule that alerts on a missing stage row for the expected run day, whatever discovery found. Not deployed.
+
+**Update 2026-11-27:** the unattended deploy of `8b3b153` on 2026-10-20 04:10 Rome rolled itself back (report in `gdelt-server:/data/home/infosphere/ytmon_deploy_backups/20261020-041001/`), so neither the alert nor anything else from 19 Oct reached production, which stayed on `4f031de`. It was blocked by two date-dependent tests, not by the alert code: `test_discovery_cadence_covers_the_frame_over_fourteen_days` and `test_resolve_channels_queues_a_channel_checked_yesterday` compare `date(<naive UTC timestamp>)` with the Pacific billing date, which differ by a day between 00:00 and 08:00 UTC; 04:10 Rome is 02:10 UTC. The rollback gate failed on the same two tests and the run ended "ROLLBACK FAILED … manual action needed" (files were restored correctly); nobody saw it. Both tests now pin the Pacific date and the alert is deployed with `dcebf9e` (entry above).
 
 ---
 

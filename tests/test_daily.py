@@ -49,6 +49,25 @@ CH = ["UC" + str(i).rjust(22, "0") for i in range(3)]
 DEAD = CH[2]
 
 
+
+@pytest.fixture
+def pacific_equals_utc_date(monkeypatch):
+    """
+    Pin the Pacific billing date to today's UTC date.
+
+    Cadence compares date(<naive UTC timestamp>) with the Pacific date. The
+    cron run (08:18 UTC = 00:18 Pacific) is the hour where the two dates
+    agree; between 00:00 and 08:00 UTC they differ by one day, and the two
+    tests below failed there: the 2026-10-20 04:10 Rome unattended deploy
+    rolled back on exactly them. Pinning makes them test the cadence, not
+    the wall clock.
+    """
+    from datetime import datetime as _dt, timezone as _tz
+    today = _dt.now(_tz.utc).date().isoformat()
+    monkeypatch.setattr(daily, "pacific_day", lambda *a, **k: today)
+    return today
+
+
 class FakeYouTube:
     """Stands in for YouTubeAPIClient; charges the real governor."""
 
@@ -1287,7 +1306,7 @@ def _cadence_cfg():
     return yaml.safe_load(open('config/config_daily.yaml'))
 
 
-def test_discovery_cadence_covers_the_frame_over_fourteen_days(tmp_path):
+def test_discovery_cadence_covers_the_frame_over_fourteen_days(tmp_path, pacific_equals_utc_date):
     """
     A 14-day run at the shipped cadence must serve the whole frame.
 
@@ -1928,7 +1947,7 @@ def test_resolve_cadence_survives_sub_second_cron_jitter(tmp_path):
         f"SELECT COUNT(*) FROM channels WHERE {frag}", (param,)).fetchone()[0] == 1
 
 
-def test_resolve_channels_queues_a_channel_checked_yesterday(tmp_path):
+def test_resolve_channels_queues_a_channel_checked_yesterday(tmp_path, pacific_equals_utc_date):
     """End to end through the stage, not just the SQL fragment."""
     con, gov, yt = fresh(tmp_path / "t.db", tiers=(0, 0, 0))
     cfg = json.loads(json.dumps(CFG))
@@ -2438,3 +2457,138 @@ def test_a_permanently_failing_video_is_bounded_by_expiry(tmp_path):
     assert con.execute(
         "SELECT comments_state FROM videos WHERE video_id = 'vold'"
     ).fetchone()[0] == 'expired'
+
+
+# ---------------------------------------------------------------------------
+# refresh_videos: a video whose channel moved outside the frame (2026-11-21)
+# ---------------------------------------------------------------------------
+
+# The real case: discovery found wjdUbeqWWto in The Wall Street Journal's
+# uploads; from 2026-11-21 videos.list names WSJ News, which is not in
+# channels. Writing that channelId failed the foreign key at daily.py:520 and
+# stopped every run 2026-11-21..26 before harvest_comments.
+MOVED_VIDEO = "wjdUbeqWWto"
+OFF_FRAME = "UCMliswJ7oukCeW35GSayhRA"
+
+
+class MovedChannelFake(FakeYouTube):
+    def videos_by_id(self, ids, part=None):
+        page = super().videos_by_id(ids, part)
+        for item in page["items"]:
+            if item["id"] == MOVED_VIDEO:
+                item["snippet"]["channelId"] = OFF_FRAME
+        return page
+
+
+def _seed_moved_case(tmp_path):
+    con, gov, _ = fresh(tmp_path / "t.db")
+    yt = MovedChannelFake(gov)
+    # The moved video sits in the middle of a batch with ordinary ones, as it
+    # did on the cluster (34-50 others in each failing batch).
+    rows = [(f"vok{i:03d}", CH[0], f"2026-09-01T00:00:{i:02d}Z") for i in range(30)]
+    rows.insert(12, (MOVED_VIDEO, CH[1], "2026-09-01T00:00:12Z"))
+    con.executemany(
+        "INSERT INTO videos (video_id, channel_id, published_at, comments_state) "
+        "VALUES (?, ?, ?, 'pending')", rows)
+    con.commit()
+    return con, gov, yt
+
+
+def test_refresh_videos_survives_a_video_moved_off_frame(tmp_path):
+    con, gov, yt = _seed_moved_case(tmp_path)
+
+    result = daily.refresh_videos(con, yt, CFG, "run-moved")
+
+    assert result["refreshed"] == 31
+    assert result["moved_off_frame"] == 1
+    assert result["skipped"] == 0
+    # The stored channel is kept, the video is refreshed and snapshotted ...
+    ch, stats = con.execute(
+        "SELECT channel_id, last_stats_at FROM videos WHERE video_id = ?",
+        (MOVED_VIDEO,)).fetchone()
+    assert ch == CH[1]
+    assert stats is not None
+    assert con.execute("SELECT COUNT(*) FROM video_snapshots WHERE video_id = ?",
+                       (MOVED_VIDEO,)).fetchone()[0] == 1
+    # ... and the move is on record, not lost.
+    move = con.execute(
+        "SELECT old_channel_id, new_channel_id FROM video_channel_moves "
+        "WHERE video_id = ?", (MOVED_VIDEO,)).fetchone()
+    assert tuple(move) == (CH[1], OFF_FRAME)
+    note = con.execute("SELECT note FROM run_log WHERE stage = 'refresh_videos'"
+                       ).fetchone()[0]
+    assert "1 moved off-frame" in note and note.endswith("due=31")
+    assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_a_moved_video_no_longer_stops_the_comment_harvest(tmp_path):
+    """The 2026-11-21 failure end to end: all four stages must log a row."""
+    con, gov, yt = _seed_moved_case(tmp_path)
+
+    daily.run(con, yt, CFG)
+
+    stages = {r[0] for r in con.execute("SELECT stage FROM run_log")}
+    assert stages == {"resolve_channels", "discover_uploads",
+                      "refresh_videos", "harvest_comments"}
+
+
+def test_a_repeated_move_updates_last_seen_only(tmp_path):
+    con, gov, yt = _seed_moved_case(tmp_path)
+    daily.refresh_videos(con, yt, CFG, "run-1")
+    con.execute("UPDATE videos SET last_stats_at = NULL")
+    con.commit()
+    daily.refresh_videos(con, yt, CFG, "run-2")
+
+    rows = con.execute("SELECT first_seen_at, last_seen_at FROM video_channel_moves"
+                       ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] <= rows[0][1]
+
+
+def test_a_move_to_a_channel_in_the_frame_is_written(tmp_path):
+    """Only off-frame channels are refused; a move inside the frame is real."""
+    con, gov, yt = _seed_moved_case(tmp_path)
+    con.execute("INSERT INTO channels (channel_id, channel_title, tier) "
+                "VALUES (?, 'WSJ News', 0)", (OFF_FRAME,))
+    con.commit()
+
+    result = daily.refresh_videos(con, yt, CFG, "run-inframe")
+
+    assert result["moved_off_frame"] == 0
+    assert con.execute("SELECT channel_id FROM videos WHERE video_id = ?",
+                       (MOVED_VIDEO,)).fetchone()[0] == OFF_FRAME
+
+
+def test_any_other_integrity_error_costs_one_video_not_the_stage(tmp_path):
+    con, gov, yt = _seed_moved_case(tmp_path)
+    con.execute("""
+        CREATE TRIGGER fail_one BEFORE UPDATE ON videos
+        WHEN NEW.video_id = 'vok005' AND NEW.last_stats_at IS NOT NULL
+        BEGIN SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed'); END""")
+    con.commit()
+
+    result = daily.refresh_videos(con, yt, CFG, "run-trigger")
+
+    assert result["skipped"] == 1
+    assert result["refreshed"] == 30
+    # The failed video stays due; its neighbours in the batch were kept.
+    assert con.execute("SELECT last_stats_at FROM videos WHERE video_id = 'vok005'"
+                       ).fetchone()[0] is None
+    assert con.execute("SELECT COUNT(*) FROM videos WHERE last_stats_at IS NOT NULL"
+                       ).fetchone()[0] == 30
+    assert con.execute("SELECT COUNT(*) FROM video_snapshots WHERE video_id = 'vok005'"
+                       ).fetchone()[0] == 0
+
+
+def test_refresh_commits_once_per_batch(tmp_path):
+    """The per-video savepoint must nest in the batch, not commit per video."""
+    con, gov, yt = _seed_moved_case(tmp_path)
+    trace = []
+    con.set_trace_callback(trace.append)
+    daily.refresh_videos(con, yt, CFG, "run-commits")
+    con.set_trace_callback(None)
+    verbs = [s.split()[0].upper() for s in trace if s.strip()]
+    # 31 videos, one batch: 31 savepoints, but a handful of commits (ledger
+    # charge, the batch, run_log), not one per video.
+    assert verbs.count("SAVEPOINT") == 31
+    assert verbs.count("COMMIT") <= 3
