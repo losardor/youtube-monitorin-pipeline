@@ -61,6 +61,13 @@ def load_config(path: str, require_key: bool = True) -> dict:
             "(deploy/run_daily.sh sources .env)."
         )
     cfg.setdefault('api', {})['youtube_api_key'] = key
+
+    # The database location is a property of the host, the rest of the config
+    # is not: YTMON_DB (set in .env, exported by deploy/paths.sh) overrides
+    # database.sqlite_path so one committed config serves every host.
+    db_override = os.environ.get('YTMON_DB')
+    if db_override:
+        cfg.setdefault('database', {})['sqlite_path'] = db_override
     return cfg
 
 

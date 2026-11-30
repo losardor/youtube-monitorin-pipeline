@@ -206,11 +206,29 @@ from one that passed.
 
 ## Coexistence with the backfill
 
-`daily.py` and `collect.py` write the same file and take the same advisory lock
-on `/data/ytmon/.ytmon.lock` — `fcntl.flock` in Python, `flock(1)` in the
-wrapper, the same kernel lock on the same inode. `run_daily.sh` uses `flock -n`
-so a collision exits 1 immediately rather than queueing behind a multi-hour
-backfill; the healthcheck reports the missed run.
+`daily.py` and `collect.py` write the same file and take the same advisory
+`fcntl.flock` on `lock.path` from the config (`data/.ytmon.lock` under the
+code directory). `run_daily.sh` additionally wraps the run in `flock -n` on
+`$YTMON_LOCK` (`/data/ytmon/.ytmon.lock` on gdelt-server), so two cron
+invocations cannot overlap; a collision exits 1 immediately rather than
+queueing behind a multi-hour job, and the healthcheck reports the missed run.
+The two locks are separate files by necessity: `daily.py` cannot take a second
+flock on a file its own wrapper holds (checked 2026-11-30: with one shared
+file the run exits with `lock_unavailable`).
+
+## Host paths
+
+Since 2026-11-30 the wrappers read every host path from `deploy/paths.sh`,
+which loads `.env` and falls back to the gdelt-server layout in the table at
+the top of this page. Variables: `YTMON_ROOT`, `YTMON_DB`, `YTMON_LOCK`,
+`YTMON_BACKUP_DIR`, `YTMON_NAS_DIR`, `YTMON_NAS_MIN_FREE_GB`, `YTMON_DATA_DIR`,
+`YTMON_RAW_DIR`, `YTMON_BACKUP_LOG`, `YTMON_DATA_MOUNT`; `.env.template` lists
+each default and the makerfaire-nuc values. `YTMON_DB` also overrides
+`database.sqlite_path` in `daily.py`, and `healthcheck.py` reads the same
+variables. With `YTMON_NAS_MIN_FREE_GB` above 0, `backup.sh` checks free space
+on the NAS before copying: below the floor it logs
+`nas_guard: <free> GB free < <floor> GB`, leaves the NAS untouched, still
+makes the local backup and the `storage_ledger` row, and exits 3.
 
 ## The replica guard
 

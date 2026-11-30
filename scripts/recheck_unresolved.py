@@ -49,7 +49,8 @@ def chunks(seq, n):
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
-    parser.add_argument('--db', default='/data/ytmon/youtube_monitoring.db')
+    parser.add_argument('--db', default=os.environ.get(
+        'YTMON_DB', '/data/ytmon/youtube_monitoring.db'))
     parser.add_argument('--budget', type=int, default=200)
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)

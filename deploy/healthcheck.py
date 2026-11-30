@@ -25,8 +25,13 @@ sys.path.insert(0, str(ROOT))
 from src.quota import pacific_day    # noqa: E402
 from src.timeutil import utcnow, utcnow_dt  # noqa: E402
 
+# Host paths: the same YTMON_* variables as deploy/paths.sh, which
+# healthcheck.sh sources before starting this file. The defaults are the
+# gdelt-server layout, so a direct invocation there needs no environment.
 DB = os.environ.get('YTMON_DB', '/data/ytmon/youtube_monitoring.db')
-NAS = '/data/nas_penpen/infosphere/ytmon'
+NAS_BACKUPS = os.environ.get('YTMON_NAS_DIR',
+                             '/data/nas_penpen/infosphere/ytmon/backups')
+NAS = str(Path(NAS_BACKUPS).parent)
 DATA_MOUNT = os.environ.get('YTMON_DATA_MOUNT', '/data')
 FREE_GB_FLOOR = 10
 # Growth must be BOTH proportionally large and absolutely large. The ratio
@@ -36,9 +41,8 @@ FREE_GB_FLOOR = 10
 NAS_GROWTH_LIMIT = 0.25
 NAS_GROWTH_MIN_BYTES = 1_000_000_000
 STALE_HOURS = 36
-BACKUP_LOG = os.environ.get(
-    'YTMON_BACKUP_LOG',
-    '/data/home/infosphere/youtube_monitoring/logs/backup.log')
+BACKUP_LOG = os.environ.get('YTMON_BACKUP_LOG',
+                            str(ROOT / 'logs' / 'backup.log'))
 BACKUP_STALE_HOURS = 36
 
 # Every daily run writes one run_log row per stage, and only when the stage
