@@ -9,10 +9,11 @@
 #   - no run_log row finished in the last 36 hours
 #   - the last run spent 0 units
 #   - harvest_comments logged 0 items while discover_uploads logged > 0 new videos
-#   - free space on /data under 10 GB
+#   - free space on the data mount (YTMON_DATA_MOUNT, default /data) under 10 GB
 #   - NAS usage under ytmon/ grew more than 25% in a day (runaway backfill)
 set -euo pipefail
 
-ROOT=/data/home/infosphere/youtube_monitoring
+. "$(dirname "${BASH_SOURCE[0]}")/paths.sh"
+unset YOUTUBE_API_KEY          # the healthcheck makes no API call
 cd "$ROOT"
 exec .venv/bin/python deploy/healthcheck.py "$@"

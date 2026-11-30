@@ -5,13 +5,16 @@
 #   - weekly tar of data/raw/ (Sundays): the archived API responses, which
 #     represent quota already spent and are cheap to keep
 #   - copy to the NAS, then prune both locations on their own schedules
+#   - NAS free-space guard (YTMON_NAS_MIN_FREE_GB): below the floor the NAS is
+#     left untouched and the job exits 3 after the local backup and the ledger
 #   - record sizes in storage_ledger so growth is watched rather than assumed
 set -euo pipefail
 
-ROOT=/data/home/infosphere/youtube_monitoring
-DB=/data/ytmon/youtube_monitoring.db
-LOCAL=/data/ytmon/backups
-NAS=/data/nas_penpen/infosphere/ytmon/backups
+. "$(dirname "${BASH_SOURCE[0]}")/paths.sh"
+unset YOUTUBE_API_KEY          # the backup makes no API call
+DB=$YTMON_DB
+LOCAL=$YTMON_BACKUP_DIR
+NAS=$YTMON_NAS_DIR
 DAY=$(date -u +%F)
 DOW=$(date -u +%u)          # 7 = Sunday
 
@@ -37,18 +40,36 @@ gzip -f "$OUT"
 log "wrote ${OUT}.gz ($(du -h "${OUT}.gz" | cut -f1))"
 
 # ---- weekly raw archive --------------------------------------------------
+RAW=""
 if [ "$DOW" = "7" ]; then
-  RAW="$LOCAL/wikidata_raw_${DAY}.tar.gz"
-  log "weekly raw archive -> $RAW"
-  tar -czf "$RAW" -C data raw
-  log "wrote $RAW ($(du -h "$RAW" | cut -f1))"
+  if [ -d "$YTMON_RAW_DIR" ]; then
+    RAW="$LOCAL/wikidata_raw_${DAY}.tar.gz"
+    log "weekly raw archive -> $RAW"
+    tar -czf "$RAW" -C "$(dirname "$YTMON_RAW_DIR")" "$(basename "$YTMON_RAW_DIR")"
+    log "wrote $RAW ($(du -h "$RAW" | cut -f1))"
+  else
+    log "WARNING: raw directory $YTMON_RAW_DIR missing; no weekly raw archive"
+  fi
 fi
 
 # ---- copy to the NAS -----------------------------------------------------
+# The guard line is printed verbatim: "nas_guard:" is what an operator greps
+# for, and the non-zero exit at the end is what the cron wrapper alerts on.
+NAS_GUARD_TRIPPED=0
 if mkdir -p "$NAS" 2>/dev/null; then
-  cp -f "${OUT}.gz" "$NAS/" && log "copied $(basename "${OUT}.gz") to NAS"
-  [ "$DOW" = "7" ] && cp -f "$LOCAL/wikidata_raw_${DAY}.tar.gz" "$NAS/" \
-    && log "copied weekly raw archive to NAS"
+  if [ "$YTMON_NAS_MIN_FREE_GB" -gt 0 ]; then
+    nas_free_gb=$(( $(df -Pk "$NAS" | awk 'NR==2 {print $4}') / 1048576 ))
+    if [ "$nas_free_gb" -lt "$YTMON_NAS_MIN_FREE_GB" ]; then
+      log "nas_guard: ${nas_free_gb} GB free < ${YTMON_NAS_MIN_FREE_GB} GB"
+      NAS_GUARD_TRIPPED=1
+    fi
+  fi
+  if [ "$NAS_GUARD_TRIPPED" = "0" ]; then
+    cp -f "${OUT}.gz" "$NAS/" && log "copied $(basename "${OUT}.gz") to NAS"
+    if [ -n "$RAW" ]; then
+      cp -f "$RAW" "$NAS/" && log "copied weekly raw archive to NAS"
+    fi
+  fi
 else
   log "WARNING: NAS path $NAS unavailable; local copy only"
 fi
@@ -66,7 +87,7 @@ done
 # for little recovery value. Three days covers the realistic 'yesterday was
 # wrong' case; the weekly and monthly tiers cover everything older.
 # Raw tarballs are kept indefinitely -- they are small and represent quota spent.
-if [ -d "$NAS" ]; then
+if [ -d "$NAS" ] && [ "$NAS_GUARD_TRIPPED" = "0" ]; then
   log "pruning NAS (3 daily, 8 weekly, then monthly; raw kept forever)"
   python3 - "$NAS" <<'PYEOF' | while read -r line; do log "  $line"; done
 import os, re, sys
@@ -100,8 +121,8 @@ fi
 # ---- storage ledger ------------------------------------------------------
 # Written after every run so growth is a measured series, not an assumption.
 db_bytes=$(stat -c %s "$DB")
-local_bytes=$(du -sb /data/ytmon 2>/dev/null | cut -f1)
-nas_bytes=$(du -sb /data/nas_penpen/infosphere/ytmon 2>/dev/null | cut -f1 || echo 0)
+local_bytes=$(du -sb "$YTMON_DATA_DIR" 2>/dev/null | cut -f1)
+nas_bytes=$(du -sb "$(dirname "$NAS")" 2>/dev/null | cut -f1 || echo 0)
 sqlite3 "$DB" <<SQL
 CREATE TABLE IF NOT EXISTS storage_ledger (
     day      TEXT NOT NULL,
@@ -116,4 +137,8 @@ INSERT INTO storage_ledger (day, location, bytes) VALUES
 ON CONFLICT(day, location) DO UPDATE SET bytes = excluded.bytes;
 SQL
 log "storage_ledger: live_db=${db_bytes} data_ytmon=${local_bytes:-0} nas_ytmon=${nas_bytes:-0}"
+if [ "$NAS_GUARD_TRIPPED" = "1" ]; then
+  log "done (local backup only: NAS guard tripped)"
+  exit 3
+fi
 log "done"

@@ -13,11 +13,15 @@ database:
   # Production, as of the 2026-09-16 cutover. The workstation copy is
   # data/youtube_monitoring.replica.db and both entry points refuse to open it
   # without --i-know-this-is-a-replica.
+  # This is the gdelt-server path and the default; YTMON_DB in the environment
+  # (.env, via deploy/paths.sh) overrides it on any other host.
   sqlite_path: /data/ytmon/youtube_monitoring.db
 
 lock:
-  # Must match the flock target in deploy/run_daily.sh and the crontab entry
-  # for collect.py, or the daily run and a backfill will not contend.
+  # The fcntl lock daily.py and collect.py both take, so a daily run and a
+  # backfill contend. The flock(1) target of deploy/run_daily.sh (YTMON_LOCK)
+  # is a second, separate file: the wrapper holds it while daily.py runs, and
+  # daily.py could not lock a file its own wrapper holds.
   path: data/.ytmon.lock
 
 api:
