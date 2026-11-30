@@ -400,6 +400,77 @@ on the same inode, so they will contend on Linux, but **this needs confirming on
 
 ---
 
+## 2026-11-30: Production host moved from gdelt-server to makerfaire-nuc, effective Pacific day 2026-12-01
+
+### Summary
+- **New production host:** `makerfaire-nuc` (192.168.0.227, user `makerfaire`). The checkout is `~/ytmon/code` at cutover commit **`9cf11a0`**: `production`, which merges `feat/configurable-paths` (`b94b78f`) into `4936b9e`.
+- **Python:** 3.12.16, with `~/ytmon/code/.venv` rebuilt by `uv venv --python 3.12`. Tests: 195 passed, 1 skipped.
+- **Database:** `~/ytmon/data/youtube_monitoring.db`.
+- **Effective date:** the server's last run was `f0bc63c95d2e` (Pacific day 2026-11-30, 6,574 units, finished 08:45:26Z). The NUC's first run is the 09:18 Rome cron on 2026-12-01, Pacific day 2026-12-01. The two hosts never ran on the same Pacific day.
+- **Paths:** set by `YTMON_*` in the NUC's `.env` and loaded by `deploy/paths.sh`. The server stays on `dcebf9e`; the paths commit is deployed on the NUC only.
+- **Backups:**
+  - local: 14 copies in `~/ytmon/backups/`
+  - NAS: moved from `.237` (`/data/nas_penpen/infosphere/ytmon/backups/`) to `.225/homes/ruggiero` (`/mnt/nas/ruggiero/ytmon/backups/`), with `YTMON_NAS_MIN_FREE_GB=500`
+- **Alerts:** through the monitor bot (`tgsignal-wrap -p ytmon`), with a daily `monitorbot-check ytmon --summary` at 11:05. The healthcheck runs with `--dry-run`, so it sends no mail.
+
+### Final copy and transfer
+- `sqlite3 youtube_monitoring.db ".backup /data/ytmon/cutover_2026-11-30.db"` on gdelt-server, taken after the server cron was stopped.
+  - `integrity_check` ok, 3,634,978,816 bytes
+  - sha256 `78d721b9b7178452b7aa063e9d335f1105cf1eaf1d60d6c4602ac9a17883a99b`, equal on the NUC after the transfer (server → Mac pipe → NUC)
+  - `integrity_check` ok on the NUC; renamed there to `youtube_monitoring.db`
+  - its last run is `f0bc63c95d2e`: 1,128,186 videos and 3,905,696 comments
+- `data/raw/`: 2,453 files and 62,744,783 file bytes, equal on both hosts.
+- `logs/run.jsonl`, `logs/pipeline.log` and `logs/backup.log` copied, with sha256 equal on both hosts. The NUC's own dry-run log was kept as `logs/pipeline.nuc-dryrun-2026-11.log`.
+- `.env` was piped server → NUC with mode 600 and never stored on the Mac. It holds `YOUTUBE_API_KEY` plus the seven `YTMON_*` lines (DB, LOCK, BACKUP_DIR, NAS_DIR, NAS_MIN_FREE_GB, DATA_DIR, DATA_MOUNT).
+
+### Server frozen
+- `/data/ytmon/youtube_monitoring.db` was renamed to `/data/ytmon/youtube_monitoring.db.frozen-at-cutover` (sha256 `23e2c9a5b550c27abafb43ef0271c6921b8eb28f0f961fa91e2c2f576f5a2558`).
+  - Its sha256 differs from the `.backup` copy because `.backup` rewrites pages; the size is the same.
+  - No `-wal` or `-shm` was present.
+- Kept on the server until Ruggiero allows deletion:
+  - `cutover_2026-11-30.db`, with its empty `-wal` and `-shm`
+  - `predeploy_20261127.db`
+  - `ytmon_scratch_20261127/`
+- Server crontab, saved as `~/crontab.pre-cutover.2026-11-30`. The three ytmon lines are commented out; nothing else changed:
+```diff
+-18 9 * * *   /data/home/infosphere/youtube_monitoring/deploy/run_daily.sh
+-46 12 * * *  /data/home/infosphere/youtube_monitoring/deploy/healthcheck.sh
++# CUTOVER 2026-11-30 # 18 9 * * *   /data/home/infosphere/youtube_monitoring/deploy/run_daily.sh
++# CUTOVER 2026-11-30 # 46 12 * * *  /data/home/infosphere/youtube_monitoring/deploy/healthcheck.sh
+-34 3 * * *   /data/home/infosphere/youtube_monitoring/deploy/backup.sh >> /data/home/infosphere/youtube_monitoring/logs/backup.log 2>&1
++# CUTOVER 2026-11-30 # 34 3 * * *   /data/home/infosphere/youtube_monitoring/deploy/backup.sh >> /data/home/infosphere/youtube_monitoring/logs/backup.log 2>&1
+```
+
+### NUC crontab
+Saved as `~/crontab.pre-ytmon.2026-11-30`; the NUC's timezone is Europe/Rome. The existing lines (`sync_s3.sh`, the dashboard refresh, `monitorbot-check nuc`) are unchanged. Added:
+```diff
++# ytmon daily collection (cutover from gdelt-server 2026-11-30; first run Pacific day 2026-12-01)
++PATH=/home/makerfaire/bots/venv/bin:/usr/local/bin:/usr/bin:/bin
++18 9 * * *   tgsignal-wrap -p ytmon -n daily -- /home/makerfaire/ytmon/code/deploy/run_daily.sh
++46 12 * * *  tgsignal-wrap -p ytmon -n healthcheck -- /home/makerfaire/ytmon/code/deploy/healthcheck.sh --dry-run
++34 3 * * *   tgsignal-wrap -p ytmon -n backup -- /home/makerfaire/ytmon/code/deploy/backup.sh >> /home/makerfaire/ytmon/code/logs/backup.log 2>&1
++5 11 * * *   monitorbot-check ytmon --summary
+```
+
+### Checks on the NUC before the first run
+- `daily.py status` opens the NUC database: the last run is `f0bc63c95d2e`, and Pacific day 2026-11-30 shows 6,574 units.
+- `deploy/healthcheck.sh --dry-run` prints `healthcheck OK` and exits 0.
+- `monitorbot-check ytmon --summary --print` reads `f0bc63c95d2e`.
+- A dry run at `9cf11a0` on a fresh copy of the 2026-11-30 backup made 0 calls and spent 0 units, with integrity ok and `video_channel_moves` present.
+- The prerequisites are in `docs/reports/nuc_prereqs_2026-11-30.md`.
+
+### Rollback (valid only until the NUC's first run on 2026-12-01 09:18)
+1. Restore `~/crontab.pre-ytmon.2026-11-30` on the NUC.
+2. `mv` the `.frozen-at-cutover` file back to `youtube_monitoring.db` on the server.
+3. Reinstall `~/crontab.pre-cutover.2026-11-30` on the server.
+
+### Open
+- The NAS credentials file (`~/.config/nas/homes-225.cred`) is ready, but the fstab still has the password in clear text. Ruggiero will make that change with sudo; it does not gate the cutover.
+- `logs/run.jsonl` is not covered by `.gitignore`, so it shows as untracked in the NUC checkout.
+- The "Current Status" block at the top of this file still names gdelt-server.
+
+---
+
 ## 2026-11-27: refresh_videos FOREIGN KEY crash, 2026-11-21..26: a video moved off-frame; fixed and deployed as `dcebf9e`
 
 ### What happened
