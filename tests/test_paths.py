@@ -314,6 +314,57 @@ def test_run_sweep_exits_1_on_a_held_lock_without_starting_python(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# YTMON_CONFIG: per-host config file (tier split, 2026-12-01)
+# ---------------------------------------------------------------------------
+
+def _exported(code: Path, name: str) -> str:
+    script = f'set -euo pipefail; . "$1/deploy/paths.sh"; echo "${{{name}:-UNSET}}"'
+    out = subprocess.run(['bash', '-c', script, 'bash', str(code)],
+                         env=_clean_env(), capture_output=True, text=True, check=True)
+    return out.stdout.strip()
+
+
+def test_paths_export_the_default_config_without_ytmon_config(tmp_path):
+    assert _exported(_host(tmp_path), 'YTMON_CONFIG') == 'config/config_daily.yaml'
+
+
+def test_paths_read_ytmon_config_from_env_file(tmp_path):
+    code = _host(tmp_path, ['YTMON_CONFIG=config/local.yaml'])
+    assert _exported(code, 'YTMON_CONFIG') == 'config/local.yaml'
+
+
+@linux_only
+@needs_flock
+@pytest.mark.parametrize('wrapper,args', [
+    ('run_daily.sh', 'daily.py run --config config/local.yaml'),
+    ('run_sweep.sh', 'daily.py run --sweep --config config/local.yaml'),
+])
+def test_wrappers_pass_ytmon_config_to_daily(tmp_path, wrapper, args):
+    data = tmp_path / 'data'
+    code = _host(tmp_path, [
+        'YOUTUBE_API_KEY=test-key-not-real',
+        f'YTMON_LOCK={data}/.ytmon.lock',
+        'YTMON_CONFIG=config/local.yaml',
+    ])
+    _python_stub(code)
+    out = subprocess.run(['bash', str(code / 'deploy' / wrapper)],
+                         env=_clean_env(), capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    log = 'sweep.jsonl' if wrapper == 'run_sweep.sh' else 'run.jsonl'
+    assert f'args={args}' in (code / 'logs' / log).read_text()
+
+
+def test_wrappers_name_no_config_file_of_their_own():
+    """The config path comes from YTMON_CONFIG, never a literal in a wrapper."""
+    for name in ('run_daily.sh', 'run_sweep.sh'):
+        code_lines = [
+            line for line in (REPO / 'deploy' / name).read_text().splitlines()
+            if not line.lstrip().startswith('#')]
+        assert not [l for l in code_lines if 'config_daily.yaml' in l], name
+        assert any('--config "$YTMON_CONFIG"' in l for l in code_lines), name
+
+
+# ---------------------------------------------------------------------------
 # backup.sh
 # ---------------------------------------------------------------------------
 

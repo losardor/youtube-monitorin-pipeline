@@ -23,6 +23,10 @@ ROOT=${YTMON_ROOT:-$_ytmon_here}
 unset _ytmon_here
 
 export YTMON_ROOT=$ROOT
+# Config file for daily.py and healthcheck.py, relative to $ROOT. A host that
+# runs its own collection (the tier 1-2 project, 2026-12-01) points this at an
+# untracked config/local.yaml so `git pull` never conflicts with it.
+export YTMON_CONFIG=${YTMON_CONFIG:-config/config_daily.yaml}
 export YTMON_DB=${YTMON_DB:-/data/ytmon/youtube_monitoring.db}
 # flock(1) target of run_daily.sh. It must be a different file from lock.path
 # in config_daily.yaml: daily.py takes its own fcntl lock on that one, and a

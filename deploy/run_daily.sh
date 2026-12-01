@@ -22,5 +22,5 @@ fi
 
 mkdir -p logs "$(dirname "$YTMON_LOCK")"
 exec flock -n "$YTMON_LOCK" \
-  .venv/bin/python daily.py run --config config/config_daily.yaml \
+  .venv/bin/python daily.py run --config "$YTMON_CONFIG" \
   >> logs/run.jsonl 2>> logs/pipeline.log
