@@ -400,6 +400,37 @@ on the same inode, so they will contend on Linux, but **this needs confirming on
 
 ---
 
+## 2026-12-01: End-of-day quota sweep deployed on makerfaire-nuc; first sweep Pacific day 2026-12-01
+
+### Summary
+- **What:** a second daily run, `daily.py run --sweep` via `deploy/run_sweep.sh`, about 90 minutes before the Pacific reset. It spends what the Pacific day has left of `sweep.budget` (9,800 of the key's 10,000) on tier 0 comments, oldest first, so the videos closest to leaving their 30-day window are served first. It stops 15 minutes before midnight Pacific, and once the Pacific day changes, through the governor's normal budget path, so it always writes its `run_log` row and cannot spend the next day's quota. It logs as stage `sweep_comments`, with reports in `logs/sweep.jsonl`.
+- **Why:** the first NUC run (`367e64b3f5ce`, Pacific day 2026-12-01) spent 6,414 of the 9,000-unit budget, while 5,977 tier 0 videos expired that day without a comment fetch. Tier 0 aged-out coverage is 25.07%.
+- **Code:** `feat/quota-sweep` merged to `production` as `cb9395e` and pushed; `sweep.expected: true` in `38c7928`. Gate report: `docs/reports/quota_sweep_gate_2026-12-01.md` (Mac 222 passed, 11 skipped; NUC 232 passed, 1 skipped).
+- **Daily spend changes from the first sweep's Pacific day, 2026-12-01:** up to 9,800 units a day instead of about 6,400. Served errors are charged (`charge_error_responses: true`), so the margin to the key's 10,000 for manual queries is 200 units. Compare whole Pacific days with the Cloud console from this day on.
+- **Daily-path change:** the comment stage now stops at the first `QuotaExhausted`. Before, it marked the video pending and tried the next one, so a key spent outside the governor cost one 403 per queued video. This applies to the 09:18 run from `cb9395e` on.
+- **Healthcheck:** `sweep_comments` rows never count towards the four daily stages, nor as "the last run" (staleness and zero-spend checks). With `sweep.expected: true`, it reports one problem when no `sweep_comments` row finished in the last 36 hours. A 0-unit sweep is healthy.
+
+### Schedule
+Two lines in Rome time. The window guard (`sweep.start_window_pacific` 22:15–22:59) lets exactly one of them run each day: 07:30 Rome is 22:30 Pacific in most weeks, and 06:30 Rome is 22:30 Pacific in the weeks when only one zone is on summer time (next: about 14–28 March and 31 October–7 November 2027). A refused start exits 0 with one `{"sweep": "skipped"}` line. `CRON_TZ` is not an option on the NUC: its cron (3.0pl1-137ubuntu3, Ubuntu 22.04.5) does not implement it. Lines for the NUC crontab, added by Ruggiero:
+```diff
++30 6 * * *   tgsignal-wrap -p ytmon -n sweep -- /home/makerfaire/ytmon/code/deploy/run_sweep.sh
++30 7 * * *   tgsignal-wrap -p ytmon -n sweep -- /home/makerfaire/ytmon/code/deploy/run_sweep.sh
+```
+
+### Checks on the NUC (2026-12-01, 16:16 Rome)
+- `git pull --ff-only`: `9cf11a0` → `cb9395e`, clean; nothing was running.
+- `deploy/run_sweep.sh` at 07:16 Pacific: refused by the window guard, exit 0, one skipped line in `logs/sweep.jsonl`, database not opened.
+- Budget-0 sweep (`--ignore-window --budget 0`, under `$YTMON_LOCK`): run `6e46ff9b61d0`, exit 0, 0 calls, 0 units; ledger for 2026-12-01 unchanged at 6,414. It queued 267,367 tier 0 videos and expired 1,123 pending tier 0 videos that had passed 30 days since the 09:18 run. Report in `~/ytmon/dryrun/sweep_dryrun_2026-12-01.json`. That `run_log` row is the dry run, not a sweep.
+- `healthcheck.py --dry-run` afterwards: OK.
+
+### Open
+- The 11:05 `monitorbot-check ytmon --summary` reads only `logs/run.jsonl` (package in `~/bots`, outside this repo); a sweep line needs a change there.
+- `logs/sweep.jsonl`, like `run.jsonl`, is not in `.gitignore`.
+- `docs/operations/ytmon_daily_run.md` still describes gdelt-server outside the new sweep section.
+- Scratch copy `~/ytmon/dryrun/sweep-test/` kept on the NUC until removal is approved.
+
+---
+
 ## 2026-11-30: Production host moved from gdelt-server to makerfaire-nuc, effective Pacific day 2026-12-01
 
 ### Summary
