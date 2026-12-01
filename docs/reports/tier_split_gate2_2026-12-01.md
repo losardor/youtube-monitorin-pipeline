@@ -4,11 +4,11 @@ Brief: `docs/briefs/CC_brief_tier_split_handover_2026-12-01.md`, gate 2. Gate 1 
 
 Work as `makerfaire` on the NUC in user space: no sudo, no crontab change, no new user, no API call (the one dry run used a placeholder key, budget 0 and blocked sockets). `~/ytmon/code` and `~/ytmon/data` untouched; the production database never opened. No value from `.env` was printed; the key comparison below printed only true/false.
 
-**Gate 2: the kit is assembled and rehearsed, but it must not leave as it is.** Two findings come first.
+**Gate 2: the kit is assembled and rehearsed, but it must not leave as it is.** Two findings come first. Blocker 1 is resolved: the key was deleted on 1 Dec 2026 (see below); blocker 2 is open.
 
 ## Blockers
 
-### 1. An API key is in the public repository's history
+### 1. An API key is in the public repository's history (resolved 1 Dec: key deleted)
 
 `losardor/youtube-monitorin-pipeline` is **public** on GitHub (`gh repo view`: visibility PUBLIC, 0 forks). A search of every commit (`git grep` over `git rev-list --all`, values never printed) finds **one full-length Google API key** (`AIza` + 35 characters):
 
@@ -19,6 +19,8 @@ Work as `makerfaire` on the NUC in user space: no sudo, no crontab change, no ne
 The LOGBOOK's earlier check ("the entire tracked tree for `AIza`-prefixed keys returns nothing", line 289) covered the tree, not the history. Whatever project that key belongs to (probably the Mac key or the 1M-request project, which the card lists among the three Cloud projects to retire), **it should be deleted in the Cloud console now**, independently of the handover: anyone who cloned or browsed the repository since it was pushed can use it against that project's quota. Rewriting history does not undo that exposure; revoking the key does.
 
 The kit's `code/.git` (54 MB) contains it too.
+
+**Resolution, 1 Dec 2026.** Identified without printing it: the key ends in `FTCk` and is the Mac key, the one still in the untracked `.env`, `config/config.yaml` and `config/config_comprehensive.yaml` of the Mac's main checkout; it is not the NUC's production key. Ruggiero deleted it in its Cloud project on 1 Dec 2026. Not verified by a request, since the brief allows no API call. The copy in the history is now inert, so the key alone no longer calls for a history rewrite; the data files of blocker 2 still do, if a clean history is wanted. Mac scripts that read the key (`collect.py`, `test_api_quick.py`) fail until a new key replaces it there or it is removed.
 
 ### 2. The repository tracks files under the brief's exclusion list
 
@@ -139,7 +141,7 @@ Nothing found that needs another account to read `/home/makerfaire`: the bots an
 
 ## Open issues
 
-1. **Revoke the key of blocker 1** in whichever Cloud project it belongs to, now. This report names the commit that holds it; do not push this report to the public repository before the key is revoked.
+1. ~~Revoke the key of blocker 1.~~ Done 1 Dec 2026 (Mac key, ending `FTCk`). Remaining: replace or remove the dead key in the Mac checkout's `.env`, `config/config.yaml` and `config/config_comprehensive.yaml`. With the key deleted, this report can be pushed.
 2. **Choose how `code/` reaches Emanuele** (blocker 2, options a–d), and whether the public repository should stay public.
 3. **Sizing caveats:** comment counts are lower bounds (young snapshots); reply pages and re-polls were not measured separately; per-channel upload rates above 14 a day were themselves capped by discovery.
 4. **Candidates file:** on the NUC at `~/ytmon/dryrun/seeds/wikidata/frame_candidates.csv`, still untracked in the repository; only needed again to regenerate the seed.
@@ -147,4 +149,4 @@ Nothing found that needs another account to read `/home/makerfaire`: the bots an
 
 ## Needs Ruggiero
 
-Blockers 1 and 2; the permissions fix; then, with sudo, Emanuele's Linux user, his SSH key, the copy of the kit to his home with `chown`; whether he gets access to the repository; the vault card changes and the new card for his project.
+Blocker 2; the permissions fix; then, with sudo, Emanuele's Linux user, his SSH key, the copy of the kit to his home with `chown`; whether he gets access to the repository; the vault card changes and the new card for his project.
