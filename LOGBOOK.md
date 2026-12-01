@@ -411,8 +411,9 @@ on the same inode, so they will contend on Linux, but **this needs confirming on
 - **Healthcheck:** `sweep_comments` rows never count towards the four daily stages, nor as "the last run" (staleness and zero-spend checks). With `sweep.expected: true`, it reports one problem when no `sweep_comments` row finished in the last 36 hours. A 0-unit sweep is healthy.
 
 ### Schedule
-Two lines in Rome time. The window guard (`sweep.start_window_pacific` 22:15–22:59) lets exactly one of them run each day: 07:30 Rome is 22:30 Pacific in most weeks, and 06:30 Rome is 22:30 Pacific in the weeks when only one zone is on summer time (next: about 14–28 March and 31 October–7 November 2027). A refused start exits 0 with one `{"sweep": "skipped"}` line. `CRON_TZ` is not an option on the NUC: its cron (3.0pl1-137ubuntu3, Ubuntu 22.04.5) does not implement it. Lines for the NUC crontab, added by Ruggiero:
+Two lines in Rome time. The window guard (`sweep.start_window_pacific` 22:15–22:59) lets exactly one of them run each day: 07:30 Rome is 22:30 Pacific in most weeks, and 06:30 Rome is 22:30 Pacific in the weeks when only one zone is on summer time (next: about 14–28 March and 31 October–7 November 2027). A refused start exits 0 with one `{"sweep": "skipped"}` line. `CRON_TZ` is not an option on the NUC: its cron (3.0pl1-137ubuntu3, Ubuntu 22.04.5) does not implement it. Added to the NUC crontab on 2026-12-01 at 16:22 Rome by Claude Code on Ruggiero's instruction, at the end of the ytmon block below its `PATH` line; the previous crontab is saved as `~/crontab.pre-sweep.2026-12-01` and nothing else changed:
 ```diff
++# ytmon end-of-day quota sweep (2026-12-01; first sweep Pacific day 2026-12-01). The window guard lets exactly one of these run a day.
 +30 6 * * *   tgsignal-wrap -p ytmon -n sweep -- /home/makerfaire/ytmon/code/deploy/run_sweep.sh
 +30 7 * * *   tgsignal-wrap -p ytmon -n sweep -- /home/makerfaire/ytmon/code/deploy/run_sweep.sh
 ```
