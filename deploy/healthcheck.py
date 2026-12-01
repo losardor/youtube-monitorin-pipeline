@@ -60,10 +60,46 @@ RUN_EXPECTED_BY = time(12, 0)
 # legitimately finds 0 new videos on a quiet day, so its output is channels
 # scanned, not videos inserted; likewise harvest_comments counts videos
 # processed, not new comments.
+# The end-of-day sweep (daily.py run --sweep) writes one run_log row under
+# its own stage name. It never counts towards EXPECTED_STAGES or towards "the
+# last run": a sweep row must not hide a daily run that died, and a sweep
+# that found nothing left to spend (0 units) is healthy.
+SWEEP_STAGE = 'sweep_comments'
+SWEEP_STALE_HOURS = 36
+CONFIG = os.environ.get('YTMON_CONFIG', str(ROOT / 'config' / 'config_daily.yaml'))
 STAGE_OUTPUT_RE = {
     'discover_uploads': re.compile(r'^(\d+)/\d+ due channels scanned'),
     'harvest_comments': re.compile(r'^(\d+)/\d+ videos'),
 }
+
+
+def sweep_expected(path: str = None) -> bool:
+    """sweep.expected from the daily config; False when absent or unreadable."""
+    try:
+        import yaml
+        with open(path or CONFIG) as f:
+            cfg = yaml.safe_load(f) or {}
+    except Exception:
+        return False
+    return bool((cfg.get('sweep') or {}).get('expected', False))
+
+
+def sweep_check(con, now: datetime, expected: bool) -> list:
+    """One problem when a sweep is expected and none finished in 36 hours."""
+    if not expected:
+        return []
+    since = (now - timedelta(hours=SWEEP_STALE_HOURS)).isoformat()
+    row = con.execute("""
+        SELECT MAX(finished_at) FROM run_log
+         WHERE stage = ? AND finished_at IS NOT NULL AND finished_at >= ?
+    """, (SWEEP_STAGE, since)).fetchone()
+    if row and row[0]:
+        return []
+    last = con.execute("SELECT MAX(finished_at) FROM run_log WHERE stage = ?",
+                       (SWEEP_STAGE,)).fetchone()[0]
+    return [f"sweep.expected is true but no {SWEEP_STAGE} row finished in the "
+            f"last {SWEEP_STALE_HOURS}h (last: {last or 'never'}). The 06:30/07:30 "
+            f"cron lines may be missing, or the sweep lost the lock."]
 
 
 def load_notify():
@@ -142,7 +178,8 @@ def stage_completeness(con, day: date) -> list:
                 SELECT run_id, stage, started_at, finished_at, items,
                        COALESCE(note, '')
                   FROM run_log
-                 WHERE started_at >= ? AND started_at <= ?""", (lo, hi))
+                 WHERE started_at >= ? AND started_at <= ?
+                   AND stage != ?""", (lo, hi, SWEEP_STAGE))
             if _to_run_tz(r[2]).date() == day]
 
     if not rows:
@@ -181,16 +218,20 @@ def stage_completeness(con, day: date) -> list:
     return problems
 
 
-def checks(con, now: datetime = None) -> list:
+def checks(con, now: datetime = None, sweep_expected: bool = None) -> list:
     problems = []
     now = now or utcnow_dt()
+    if sweep_expected is None:
+        sweep_expected = globals()['sweep_expected']()
 
     problems += stage_completeness(con, expected_run_day(now))
+    problems += sweep_check(con, now, sweep_expected)
 
+    # The last *daily* run: sweep rows are judged by sweep_check alone.
     last = con.execute("""
         SELECT run_id, MAX(finished_at) FROM run_log
-         WHERE finished_at IS NOT NULL
-    """).fetchone()
+         WHERE finished_at IS NOT NULL AND stage != ?
+    """, (SWEEP_STAGE,)).fetchone()
     if not last or not last[1]:
         problems.append("No completed run has ever been recorded in run_log.")
         return problems
@@ -203,8 +244,8 @@ def checks(con, now: datetime = None) -> list:
             f"({finished}); the cron may not be firing.")
 
     stages = {r[0]: (r[1], r[2]) for r in con.execute(
-        "SELECT stage, units_spent, items FROM run_log WHERE run_id = ?",
-        (run_id,))}
+        "SELECT stage, units_spent, items FROM run_log "
+        "WHERE run_id = ? AND stage != ?", (run_id, SWEEP_STAGE))}
     total_units = sum(u or 0 for u, _ in stages.values())
     if total_units == 0:
         problems.append(f"Last run {run_id} spent 0 units across all stages.")
@@ -224,7 +265,7 @@ def checks(con, now: datetime = None) -> list:
     # assumed.
     for stage, units, note in con.execute("""
             SELECT stage, units_spent, COALESCE(note, '') FROM run_log
-             WHERE run_id = ?""", (run_id,)):
+             WHERE run_id = ? AND stage != ?""", (run_id, SWEEP_STAGE)):
         match = re.search(r'due=(\d+)', note)
         if match and int(match.group(1)) > 0 and (units or 0) == 0:
             problems.append(

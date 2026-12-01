@@ -2688,6 +2688,7 @@ def test_sweep_allowance_is_sweep_budget_minus_todays_spend(tmp_path, monkeypatc
 def test_sweep_takes_the_oldest_video_and_the_daily_run_the_newest(tmp_path):
     """Allowance for one video: the sweep saves the 29-day-old one."""
     def setup(path):
+        path.mkdir()
         con, gov, yt = _sweep_env(path, budget=1, comment_pages=1)
         for vid, age in (('d29', 29), ('d15', 15), ('d01', 1)):
             _pending(con, vid, CH[0], age)
