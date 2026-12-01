@@ -232,6 +232,88 @@ def test_run_daily_still_refuses_without_env_file(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# run_sweep.sh
+# ---------------------------------------------------------------------------
+
+def _python_stub(code: Path, marker: Path = None) -> None:
+    """Stands in for the venv interpreter: records what the wrapper passed."""
+    stub = code / '.venv' / 'bin' / 'python'
+    stub.parent.mkdir(parents=True)
+    stub.write_text('#!/usr/bin/env bash\n'
+                    + (f'touch "{marker}"\n' if marker else '')
+                    + 'echo "args=$*"\n'
+                    'echo "db=$YTMON_DB"\n'
+                    'flock -n "$YTMON_LOCK" true && echo "lock=free" || echo "lock=held"\n')
+    stub.chmod(0o755)
+
+
+def test_run_sweep_has_no_hard_coded_host_path():
+    code_lines = [
+        line for line in (REPO / 'deploy' / 'run_sweep.sh').read_text().splitlines()
+        if not line.lstrip().startswith('#')]
+    assert not [l for l in code_lines if '/data/' in l]
+
+
+@linux_only
+@needs_flock
+def test_run_sweep_takes_the_daily_lock_and_logs_apart(tmp_path):
+    data = tmp_path / 'data'
+    code = _host(tmp_path, [
+        'YOUTUBE_API_KEY=test-key-not-real',
+        f'YTMON_DB={data}/youtube_monitoring.db',
+        f'YTMON_LOCK={data}/.ytmon.lock',
+    ])
+    _python_stub(code)
+    out = subprocess.run(['bash', str(code / 'deploy' / 'run_sweep.sh')],
+                         env=_clean_env(), capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    record = (code / 'logs' / 'sweep.jsonl').read_text()
+    assert 'args=daily.py run --sweep --config config/config_daily.yaml' in record
+    assert f'db={data}/youtube_monitoring.db' in record
+    assert 'lock=held' in record
+    assert not (code / 'logs' / 'run.jsonl').exists()
+
+
+@linux_only
+@needs_flock
+def test_run_sweep_refuses_without_env_file(tmp_path):
+    code = _host(tmp_path)
+    out = subprocess.run(['bash', str(code / 'deploy' / 'run_sweep.sh')],
+                         env=_clean_env(YTMON_LOCK=str(tmp_path / 'l.lock')),
+                         capture_output=True, text=True)
+    assert out.returncode == 78
+    assert '.env missing' in out.stderr
+
+
+@linux_only
+@needs_flock
+def test_run_sweep_refuses_without_api_key(tmp_path):
+    code = _host(tmp_path, [f'YTMON_LOCK={tmp_path}/l.lock'])
+    out = subprocess.run(['bash', str(code / 'deploy' / 'run_sweep.sh')],
+                         env=_clean_env(), capture_output=True, text=True)
+    assert out.returncode == 78
+    assert 'YOUTUBE_API_KEY unset' in out.stderr
+
+
+@linux_only
+@needs_flock
+def test_run_sweep_exits_1_on_a_held_lock_without_starting_python(tmp_path):
+    import fcntl
+    lock = tmp_path / 'data' / '.ytmon.lock'
+    lock.parent.mkdir()
+    code = _host(tmp_path, ['YOUTUBE_API_KEY=test-key-not-real',
+                            f'YTMON_LOCK={lock}'])
+    marker = tmp_path / 'python-started'
+    _python_stub(code, marker)
+    with open(lock, 'w') as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)   # the daily run
+        out = subprocess.run(['bash', str(code / 'deploy' / 'run_sweep.sh')],
+                             env=_clean_env(), capture_output=True, text=True)
+    assert out.returncode == 1
+    assert not marker.exists()
+
+
+# ---------------------------------------------------------------------------
 # backup.sh
 # ---------------------------------------------------------------------------
 

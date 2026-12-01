@@ -31,6 +31,7 @@ Two deliberate differences from the ytmon reference implementation:
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import sqlite3
@@ -40,7 +41,7 @@ from typing import Dict, List, Optional
 
 from src.errors import QuotaExhausted, CommentsDisabled, ItemUnavailable, APIError
 from src.timeutil import utcnow as _utcnow, utcnow_dt
-from src.quota import Budget, pacific_day
+from src.quota import Budget, PACIFIC, pacific_day
 
 logger = logging.getLogger(__name__)
 
@@ -628,7 +629,13 @@ def _write_video_refresh(con, vid, item, channel_id, duration_seconds,
 # stage 4: comments
 # ---------------------------------------------------------------------------
 
-def _comment_queue(con, cfg) -> List[sqlite3.Row]:
+# Queue orders for _comment_queue. Tier first in both; within a tier the daily
+# run serves the newest videos (live conversations) and the end-of-day sweep
+# the oldest (the next to leave their tracking window).
+QUEUE_ORDERS = {'newest_first': 'DESC', 'oldest_first': 'ASC'}
+
+
+def _comment_queue(con, cfg, order: str = 'newest_first') -> List[sqlite3.Row]:
     """
     Videos worth spending comment quota on, most deserving first.
 
@@ -639,6 +646,10 @@ def _comment_queue(con, cfg) -> List[sqlite3.Row]:
     The tracking window is per tier, so a tier-2 video stops being re-polled
     after 7 days while a tier-0 video keeps going for 30.
     """
+    if order not in QUEUE_ORDERS:
+        raise ValueError(f"unknown queue order {order!r}; "
+                         f"expected one of {', '.join(QUEUE_ORDERS)}")
+    direction = QUEUE_ORDERS[order]
     growth = cfg['limits']['recomment_growth_ratio']
     tracking = cfg['schedule']['comment_tracking_days']
 
@@ -673,7 +684,7 @@ def _comment_queue(con, cfg) -> List[sqlite3.Row]:
                 AND l.comment_count IS NOT NULL
                 AND l.comment_count > COALESCE(v.last_comment_count, 0) * ?))
          ORDER BY COALESCE(c.tier, 0) ASC,
-                  v.published_at DESC
+                  v.published_at {direction}
     """
     params.append(growth)
     return con.execute(sql, list(tier_params) + params).fetchall()
@@ -834,9 +845,20 @@ def _coverage_note(covs: List[dict]) -> str:
         for c in covs)
 
 
-def harvest_comments(con, client, cfg: dict, run_id: str) -> dict:
+def harvest_comments(con, client, cfg: dict, run_id: str,
+                     stage_name: str = 'harvest_comments',
+                     queue_order: str = 'newest_first') -> dict:
     """
     Pull comment threads, resuming mid-video where a previous run stopped.
+
+    stage_name is the run_log stage; the end-of-day sweep logs as
+    sweep_comments so the healthcheck can tell it from the daily stage.
+    queue_order is passed to _comment_queue.
+
+    A QuotaExhausted refusal ends the stage: the video keeps its cursor and
+    stays pending, and no further video is tried. (Until 2026-12-01 the loop
+    moved on to the next video, so a key spent outside the governor cost one
+    403 per queued video.)
 
     The page cap is per tier: tier 0 gets 50 pages (5,000 comments), tier 2
     gets 3. A video that hits its cap is marked done with its cursor kept, so
@@ -852,8 +874,9 @@ def harvest_comments(con, client, cfg: dict, run_id: str) -> dict:
     # queue length means "work still worth doing" rather than "work ever due".
     expired = expire_stale_pending(con, cfg)
 
-    queue = _comment_queue(con, cfg)
+    queue = _comment_queue(con, cfg, order=queue_order)
     n_comments, n_videos = 0, 0
+    quota_refused = False
 
     for row in queue:
         if not budget.ok():
@@ -905,8 +928,10 @@ def harvest_comments(con, client, cfg: dict, run_id: str) -> dict:
             state, token = 'disabled', None
         except ItemUnavailable:
             state, token = 'unavailable', None
-        except QuotaExhausted:
+        except QuotaExhausted as e:
             state = 'pending'
+            quota_refused = True
+            logger.warning(f"{stage_name}: quota refused at {vid}, stopping: {e}")
         except APIError as e:
             logger.warning(f"commentThreads failed for {vid}: {e}")
             state = 'pending'
@@ -920,9 +945,11 @@ def harvest_comments(con, client, cfg: dict, run_id: str) -> dict:
         """, (state, token, pages_done, row['current_count'], vid))
         con.commit()
         n_videos += 1
+        if quota_refused:
+            break
 
     covs = [comment_coverage(con, cfg, tier=t) for t in collect_tiers(cfg)]
-    log_run(con, run_id, 'harvest_comments', started, budget, n_comments,
+    log_run(con, run_id, stage_name, started, budget, n_comments,
             f"{n_videos}/{len(queue)} videos, {expired} expired, "
             f"{_coverage_note(covs)} due={len(queue)}")
     return {'queued': len(queue), 'videos_done': n_videos,
@@ -963,6 +990,61 @@ def run(con, client, cfg: dict, stages=DEFAULT_STAGES) -> dict:
         report['stages'][name] = STAGES[name](con, client, cfg, run_id)
         logger.info(f"stage {name}: {report['stages'][name]}")
 
+    report['quota_after'] = client.governor.spent_today()
+    report['units_spent'] = report['quota_after'] - report['quota_before']
+    report['finished_at'] = utcnow()
+    return report
+
+
+# ---------------------------------------------------------------------------
+# end-of-day sweep
+# ---------------------------------------------------------------------------
+
+SWEEP_STAGE = 'sweep_comments'
+
+
+def in_sweep_window(sweep_cfg: dict, when: datetime) -> bool:
+    """
+    Whether `when` falls inside sweep.start_window_pacific, read in Pacific
+    local time. Both ends are whole minutes and inclusive: ["22:15", "22:59"]
+    admits 22:15:00 to 22:59:59.
+    """
+    start, end = sweep_cfg['start_window_pacific']
+    hhmm = when.astimezone(PACIFIC).strftime('%H:%M')
+    return start <= hhmm <= end
+
+
+def run_sweep(con, client, cfg: dict) -> dict:
+    """
+    Spend what is left of the Pacific day on tier 0 comments, oldest first.
+
+    The caller builds the governor with sweep.budget as the day's budget and
+    the stop rule; here the comment stage gets the whole remainder (share
+    1.0), is restricted to sweep.max_tier, and logs as sweep_comments.
+    Returns a report shaped like run()'s, with mode 'sweep'.
+    """
+    sweep = cfg['sweep']
+    scfg = copy.deepcopy(cfg)
+    scfg['quota']['share_comments'] = 1.0
+    scfg.setdefault('limits', {})['max_tier'] = int(sweep['max_tier'])
+
+    run_id = uuid.uuid4().hex[:12]
+    report = {
+        'run_id': run_id,
+        'mode': 'sweep',
+        'started_at': utcnow(),
+        'quota_before': client.governor.spent_today(),
+        'stages': {},
+    }
+    logger.info(f"stage {SWEEP_STAGE} starting")
+    report['stages'][SWEEP_STAGE] = harvest_comments(
+        con, client, scfg, run_id, stage_name=SWEEP_STAGE,
+        queue_order=sweep.get('comment_queue_order', 'oldest_first'))
+    logger.info(f"stage {SWEEP_STAGE}: {report['stages'][SWEEP_STAGE]}")
+
+    stop = getattr(client.governor, 'stop_reason', lambda: None)()
+    if stop:
+        report['stopped_by'] = stop
     report['quota_after'] = client.governor.spent_today()
     report['units_spent'] = report['quota_after'] - report['quota_before']
     report['finished_at'] = utcnow()

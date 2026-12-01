@@ -20,3 +20,34 @@ CRON_TZ=Europe/Rome
 # has no MTA, so without this redirect cron discards the integrity_check
 # verdict and healthcheck.py has nothing to read.
 34 3 * * *   /data/home/infosphere/youtube_monitoring/deploy/backup.sh >> /data/home/infosphere/youtube_monitoring/logs/backup.log 2>&1
+
+# --- End-of-day quota sweep: PROPOSED, not installed (2026-12-01) ----------
+# deploy/run_sweep.sh spends what the Pacific day has left on tier 0 comments,
+# about 90 minutes before the reset. The start must fall near 22:30 Pacific
+# all year. Rome is 9 hours ahead of Pacific, 8 in the weeks when only one of
+# the two zones is on summer time (mid-March to the end of March, and from
+# the end of October to the first Sunday of November). Two lines, both in
+# Rome time; daily.py refuses a start outside sweep.start_window_pacific
+# (22:15-22:59 Pacific), so exactly one of them runs a day:
+#   07:30 Rome = 22:30 Pacific normally     (06:30 Rome = 21:30: refused)
+#   06:30 Rome = 22:30 Pacific in the gaps  (07:30 Rome = 23:30: refused)
+# Minutes :30 clear the 03:34 backup, the 09:18 run and the 11:05 summary;
+# they coincide with the NUC's light */15 jobs (dashboard refresh, monitor-bot
+# NUC check), which share no file or lock with ytmon. makerfaire-nuc form (system timezone Europe/Rome, no
+# CRON_TZ line; the PATH line already in that crontab finds tgsignal-wrap, so
+# a lock collision (exit 1) or a crash reaches the monitor bot, while an
+# outside-window refusal exits 0 and stays quiet):
+#
+# 30 6 * * *   tgsignal-wrap -p ytmon -n sweep -- /home/makerfaire/ytmon/code/deploy/run_sweep.sh
+# 30 7 * * *   tgsignal-wrap -p ytmon -n sweep -- /home/makerfaire/ytmon/code/deploy/run_sweep.sh
+#
+# Not proposed: a single `CRON_TZ=America/Los_Angeles` + `30 22 * * *` line.
+# Checked read-only on makerfaire-nuc 2026-12-01: Ubuntu 22.04.5, cron
+# 3.0pl1-137ubuntu3 (Debian vixie cron); neither crontab(5) nor the cron
+# binary mentions CRON_TZ, so it is not implemented and would be read as an
+# ordinary environment variable. The line would fire at 22:30 Rome (13:30
+# Pacific), be refused by the window guard every day, and never sweep. (The
+# CRON_TZ=Europe/Rome line of the gdelt-server era above only worked because
+# that host's own zone gave the same result.) Where CRON_TZ is honoured
+# (cronie), it applies to every line after it, so it would also move any job
+# added below it.

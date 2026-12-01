@@ -112,6 +112,24 @@ limits:
     1: 10
     2: 3
 
+# End-of-day sweep: `daily.py run --sweep` (deploy/run_sweep.sh), about 90
+# minutes before the Pacific reset. Comments only, tier 0, oldest first: the
+# videos closest to leaving their 30-day window. The 09:18 run leaves about
+# 2,600 budget units plus the 1,000 headroom unspent (2026-12-01: 6,414 of
+# 9,000); the sweep spends sweep.budget minus whatever the day has already
+# spent, so it can never take more than the key's day.
+sweep:
+  expected: false                 # healthcheck expects a sweep row once true
+  budget: 9800                    # of the key's 10,000; served errors are charged
+  max_tier: 0
+  comment_queue_order: oldest_first
+  # Pacific local time, minutes inclusive. Two cron lines (06:30 and 07:30
+  # Rome) fire daily; this window lets exactly one of them run all year.
+  start_window_pacific: ["22:15", "22:59"]
+  # No call within this many minutes of midnight Pacific, nor once the
+  # Pacific day has changed: the sweep can never spend the next day's quota.
+  stop_before_reset_minutes: 15
+
 logging:
   level: INFO
   file: logs/pipeline.log

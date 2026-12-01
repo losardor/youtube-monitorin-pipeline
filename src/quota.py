@@ -20,7 +20,7 @@ actual charges.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 
 try:
     from zoneinfo import ZoneInfo
@@ -70,7 +70,8 @@ class QuotaGovernor:
     """
 
     def __init__(self, con, daily_budget: int, forbidden_endpoints=frozenset(),
-                 charge_error_responses: bool = False):
+                 charge_error_responses: bool = False,
+                 stop_before_reset_minutes: int | None = None, clock=None):
         self.con = con
         self.daily_budget = int(daily_budget)
         self.forbidden_endpoints = frozenset(forbidden_endpoints)
@@ -82,6 +83,19 @@ class QuotaGovernor:
         self.session_calls = 0
         self.session_error_calls = 0
 
+        # Optional stop rule, used by the end-of-day sweep: no call within
+        # `stop_before_reset_minutes` of midnight Pacific, and none once the
+        # Pacific day has changed since construction. Ending through
+        # can_afford means the stage stops on the normal budget path, writes
+        # its run_log row, and can never spend the next day's quota. The clock
+        # returns an aware datetime and is injectable for tests; the ledger
+        # keying does not use it.
+        self._clock = clock or (lambda: datetime.now(PACIFIC))
+        self.stop_before_reset_minutes = (
+            None if stop_before_reset_minutes is None
+            else int(stop_before_reset_minutes))
+        self.start_day = pacific_day(self._clock())
+
     def spent_today(self) -> int:
         row = self.con.execute(
             "SELECT COALESCE(SUM(units), 0) FROM quota_ledger WHERE day = ?",
@@ -92,7 +106,24 @@ class QuotaGovernor:
     def remaining(self) -> int:
         return max(0, self.daily_budget - self.spent_today())
 
+    def stop_reason(self) -> str | None:
+        """Why the stop rule refuses a call now, or None. None without the rule."""
+        if self.stop_before_reset_minutes is None:
+            return None
+        now = self._clock().astimezone(PACIFIC)
+        if pacific_day(now) != self.start_day:
+            return f"Pacific day changed ({self.start_day} -> {pacific_day(now)})"
+        midnight = (now + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        minutes_left = (midnight - now).total_seconds() / 60
+        if minutes_left <= self.stop_before_reset_minutes:
+            return (f"{minutes_left:.0f} min to the Pacific reset, within "
+                    f"{self.stop_before_reset_minutes}")
+        return None
+
     def can_afford(self, cost: int) -> bool:
+        if self.stop_reason() is not None:
+            return False
         return self.remaining() >= cost
 
     def is_forbidden(self, endpoint: str) -> bool:
