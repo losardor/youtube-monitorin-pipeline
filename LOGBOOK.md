@@ -400,6 +400,18 @@ on the same inode, so they will contend on Linux, but **this needs confirming on
 
 ---
 
+## 2026-12-01: Tier 0 only from Pacific day 2026-12-02; tiers 1 and 2 move to a separate project
+
+### Summary
+- **Decision (1 Dec):** the monitoring splits into two research projects, each its own API client. This project keeps tier 0 (the NewsGuard frame, misinformation), aiming at complete coverage. Tiers 1 and 2 (polarisation in emergent news media) move to Emanuele Brugnoli's project: his own Google account, Cloud project and key, his own Linux user, database, cron, backups and alerts on makerfaire-nuc. The two collections exchange no API data unless YouTube approves it.
+- **Effective:** Pacific day 2026-12-02, the first run after the deploy of `077dcf7` (merge of `feat/tier-split`, pulled on the NUC on 1 Dec). From that day `collect_tiers` is `[0]`. The sweep of 2 Dec 07:30 Rome (Pacific day 2026-12-01) already runs on this code; it was tier 0 only before.
+- **Tier 1 and 2 rows stay in this database as a record** and are queued by no stage. On the 1 Dec backup: tier 1 788 channels, 260,265 videos; tier 2 668 channels, 28,864 videos; neither tier ever had a comment collected. Their 44,860 pending videos stay `pending` (no longer expired); the harvest coverage note reports tier 0 only.
+- **Freed quota:** tier 1 and 2 discovery (about 160 units a day) and their video refreshes now go to tier 0 through the stage shares.
+- **`YTMON_CONFIG`** (default `config/config_daily.yaml`) selects the config for the wrappers, `daily.py` and the healthcheck; a host with its own collection uses an untracked `config/local.yaml`.
+- **Seed tools:** `scripts/export_seed.py` (channel IDs, our tier decision, Wikidata fields only) and `scripts/init_from_seed.py`. Gate report: `docs/reports/tier_split_gate1_2026-12-01.md`.
+
+---
+
 ## 2026-12-01: End-of-day quota sweep deployed on makerfaire-nuc; first sweep Pacific day 2026-12-01
 
 ### Summary
