@@ -2592,3 +2592,489 @@ def test_refresh_commits_once_per_batch(tmp_path):
     # charge, the batch, run_log), not one per video.
     assert verbs.count("SAVEPOINT") == 31
     assert verbs.count("COMMIT") <= 3
+
+
+# ---------------------------------------------------------------------------
+# End-of-day quota sweep (brief 2026-12-01)
+# ---------------------------------------------------------------------------
+
+import re                                                            # noqa: E402
+from datetime import timedelta as _td                                # noqa: E402
+from src.quota import Budget, PACIFIC, pacific_day                   # noqa: E402
+
+SWEEP = {"expected": False, "budget": 9800, "max_tier": 0,
+         "comment_queue_order": "oldest_first",
+         "start_window_pacific": ["22:15", "22:59"],
+         "stop_before_reset_minutes": 15}
+
+
+def _sweep_cfg(**sweep):
+    cfg = json.loads(json.dumps(CFG))
+    cfg['collect_tiers'] = [0, 1, 2]
+    cfg['schedule']['comment_tracking_days'] = {'0': 30, '1': 14, '2': 7}
+    cfg['sweep'] = dict(SWEEP, **sweep)
+    return cfg
+
+
+def _sweep_env(tmp_path, tiers=(0, 0, 0), budget=9800, **kw):
+    """fresh() with the governor the sweep uses: sweep.budget as the day."""
+    con, _, yt = fresh(tmp_path / "s.db", tiers=tiers, **kw)
+    gov = QuotaGovernor(con, budget, forbidden_endpoints=DAILY_FORBIDDEN_ENDPOINTS)
+    yt.governor = gov
+    return con, gov, yt
+
+
+def _preload_ledger(con, units, endpoint='videos'):
+    con.execute("INSERT INTO quota_ledger (day, endpoint, calls, units, error_calls) "
+                "VALUES (?, ?, ?, ?, 0)", (pacific_day(), endpoint, units, units))
+    con.commit()
+
+
+def _pending(con, vid, channel, days_ago, **cols):
+    names = ['video_id', 'channel_id', 'published_at', 'comments_state'] + list(cols)
+    values = [vid, channel, daily._iso_days_ago(days_ago), 'pending'] + list(cols.values())
+    con.execute(f"INSERT INTO videos ({', '.join(names)}) VALUES "
+                f"({', '.join('?' * len(names))})", values)
+    con.commit()
+
+
+def _budget_spy(monkeypatch):
+    opened = []
+
+    class Spy(Budget):
+        def __init__(self, gov, share, floor=0):
+            super().__init__(gov, share, floor)
+            opened.append(self)
+    monkeypatch.setattr(daily, 'Budget', Spy)
+    return opened
+
+
+def _run_rows(con):
+    return con.execute("SELECT stage, units_spent, items, note FROM run_log").fetchall()
+
+
+class _Clock:
+    """A Pacific wall clock the test moves by hand."""
+
+    def __init__(self, *ymdhm):
+        from datetime import datetime as _datetime
+        self.now = _datetime(*ymdhm, tzinfo=PACIFIC)
+
+    def __call__(self):
+        return self.now
+
+
+# --- known answers ----------------------------------------------------------
+
+def test_sweep_allowance_is_sweep_budget_minus_todays_spend(tmp_path, monkeypatch):
+    """6,414 spent by the 09:18 run, sweep.budget 9,800: 3,386 left to sweep."""
+    opened = _budget_spy(monkeypatch)
+    con, gov, yt = _sweep_env(tmp_path, comment_pages=5000)
+    cfg = _sweep_cfg()
+    cfg['limits']['max_comment_pages_per_video'] = {0: 5000}
+    _preload_ledger(con, 6414)
+    _pending(con, 'deep', CH[0], 20)       # more work than the allowance covers
+
+    report = daily.run_sweep(con, yt, cfg)
+
+    assert len(opened) == 1
+    assert opened[0].share == 1.0
+    assert opened[0].allowance == 3386
+    spent = report['stages']['sweep_comments']['units']
+    assert 0 < spent <= 3386
+    assert gov.spent_today() == 6414 + spent <= 9800
+
+
+def test_sweep_takes_the_oldest_video_and_the_daily_run_the_newest(tmp_path):
+    """Allowance for one video: the sweep saves the 29-day-old one."""
+    def setup(path):
+        con, gov, yt = _sweep_env(path, budget=1, comment_pages=1)
+        for vid, age in (('d29', 29), ('d15', 15), ('d01', 1)):
+            _pending(con, vid, CH[0], age)
+        return con, yt
+
+    cfg = _sweep_cfg(budget=1)
+    cfg['limits']['fetch_full_replies'] = False
+
+    con, yt = setup(tmp_path / "a")
+    daily.run_sweep(con, yt, cfg)
+    assert [c for c in yt.calls if c[0] == 'commentThreads'] == [('commentThreads', 'd29')]
+
+    con, yt = setup(tmp_path / "b")
+    daily.harvest_comments(con, yt, cfg, 'daily-run')
+    assert [c for c in yt.calls if c[0] == 'commentThreads'] == [('commentThreads', 'd01')]
+
+
+def test_sweep_writes_one_sweep_comments_row_and_no_harvest_row(tmp_path):
+    con, gov, yt = _sweep_env(tmp_path)
+    _pending(con, 'v1', CH[0], 3)
+    report = daily.run_sweep(con, yt, _sweep_cfg())
+
+    rows = _run_rows(con)
+    assert [r[0] for r in rows] == ['sweep_comments']
+    assert rows[0][1] == report['stages']['sweep_comments']['units'] > 0
+    # The note keeps the shape the healthcheck parses.
+    assert re.search(r'^\d+/\d+ videos', rows[0][3]) and 'due=' in rows[0][3]
+
+
+def test_sweep_resumes_a_partly_fetched_video_from_its_cursor(tmp_path):
+    con, gov, yt = _sweep_env(tmp_path, comment_pages=5)
+    cfg = _sweep_cfg()
+    cfg['limits']['max_comment_pages_per_video'] = {0: 10}
+    _pending(con, 'half', CH[0], 10, comment_cursor='3', comment_pages_fetched=3)
+
+    daily.run_sweep(con, yt, cfg)
+
+    ids = {r[0] for r in con.execute("SELECT comment_id FROM comments")}
+    assert 'half-c30' in ids and 'half-c40' in ids
+    assert not any(i.startswith(('half-c0', 'half-c1', 'half-c2')) for i in ids)
+    state, pages = con.execute("SELECT comments_state, comment_pages_fetched "
+                               "FROM videos WHERE video_id = 'half'").fetchone()
+    assert (state, pages) == ('done', 5)
+
+
+# --- false-positive guards --------------------------------------------------
+
+def test_sweep_never_touches_a_tier1_video(tmp_path):
+    con, gov, yt = _sweep_env(tmp_path, tiers=(0, 1, 0))
+    _pending(con, 't1', CH[1], 1)
+
+    report = daily.run_sweep(con, yt, _sweep_cfg())
+
+    assert yt.calls == []
+    assert gov.remaining() == 9800
+    assert report['stages']['sweep_comments']['queued'] == 0
+    state, pages = con.execute("SELECT comments_state, COALESCE(comment_pages_fetched, 0) "
+                               "FROM videos WHERE video_id = 't1'").fetchone()
+    assert (state, pages) == ('pending', 0)
+
+
+# --- invariants -------------------------------------------------------------
+
+def test_stop_rule_closes_fifteen_minutes_before_the_reset(tmp_path):
+    db = Database(db_path=str(tmp_path / "g.db"))
+    clock = _Clock(2026, 12, 1, 23, 44)
+    gov = QuotaGovernor(db.conn, 9800, stop_before_reset_minutes=15, clock=clock)
+    assert gov.can_afford(1)
+    clock.now = clock.now.replace(minute=46)
+    assert not gov.can_afford(1)
+
+
+def test_stop_rule_closes_once_the_pacific_day_changes(tmp_path):
+    db = Database(db_path=str(tmp_path / "g.db"))
+    clock = _Clock(2026, 12, 1, 22, 30)
+    gov = QuotaGovernor(db.conn, 9800, stop_before_reset_minutes=15, clock=clock)
+    assert gov.can_afford(1)
+    clock.now = clock.now + _td(minutes=100)     # 00:10 on 12-02
+    assert not gov.can_afford(1)
+
+
+def test_governor_without_the_stop_rule_ignores_the_hour(tmp_path):
+    db = Database(db_path=str(tmp_path / "g.db"))
+    clock = _Clock(2026, 12, 1, 23, 59)
+    gov = QuotaGovernor(db.conn, 9800, clock=clock)
+    assert gov.can_afford(1)
+    clock.now = clock.now + _td(minutes=11)
+    assert gov.can_afford(1)
+    assert QuotaGovernor(db.conn, 9800).can_afford(1)
+
+
+def test_sweep_ends_on_the_stop_rule_and_still_writes_its_row(tmp_path):
+    """The stop rule ends the stage through the normal budget path."""
+    con, _, yt = fresh(tmp_path / "s.db", comment_pages=1000)
+    clock = _Clock(2026, 12, 1, 23, 40)
+    gov = QuotaGovernor(con, 9800, forbidden_endpoints=DAILY_FORBIDDEN_ENDPOINTS,
+                        stop_before_reset_minutes=15, clock=clock)
+    yt.governor = gov
+    charge = gov.charge
+
+    def ticking(endpoint, cost):              # every call takes a minute
+        charge(endpoint, cost)
+        clock.now = clock.now + _td(minutes=1)
+    gov.charge = ticking
+
+    cfg = _sweep_cfg()
+    cfg['limits']['max_comment_pages_per_video'] = {0: 1000}
+    _pending(con, 'long', CH[0], 5)
+    daily.run_sweep(con, yt, cfg)
+
+    assert gov.session_calls == 5             # 23:40 .. 23:44; closed at 23:45
+    assert [r[0] for r in _run_rows(con)] == ['sweep_comments']
+    assert con.execute("SELECT comments_state FROM videos").fetchone()[0] == 'pending'
+
+
+@pytest.mark.parametrize("hhmm,inside", [
+    ((22, 14, 59), False), ((22, 15, 0), True), ((22, 30, 0), True),
+    ((22, 59, 59), True), ((23, 0, 0), False), ((10, 0, 0), False)])
+def test_sweep_window_is_read_in_pacific_time(hhmm, inside):
+    from datetime import datetime as _datetime
+    when = _datetime(2026, 12, 1, *hhmm, tzinfo=PACIFIC)
+    assert daily.in_sweep_window(SWEEP, when) is inside
+    # The same instant expressed in Rome time gives the same answer.
+    from zoneinfo import ZoneInfo
+    assert daily.in_sweep_window(SWEEP, when.astimezone(ZoneInfo('Europe/Rome'))) is inside
+
+
+def _cli_setup(tmp_path, monkeypatch, pacific_now):
+    """daily.py on a scratch database, a fake client and a fixed Pacific clock."""
+    import yaml as _yaml
+    import daily as cli
+
+    db_path = tmp_path / "cli.db"
+    Database(db_path=str(db_path)).close()
+    con = sqlite3.connect(str(db_path))
+    for cid in CH:
+        con.execute("INSERT INTO channels (channel_id, channel_title, tier) "
+                    "VALUES (?, 'x', 0)", (cid,))
+    con.execute("INSERT INTO videos (video_id, channel_id, published_at, comments_state) "
+                "VALUES ('cli_v', ?, ?, 'pending')", (CH[0], daily._iso_days_ago(20)))
+    con.commit()
+    con.close()
+
+    cfg = _yaml.safe_load(open('config/config_daily.yaml'))
+    cfg['database']['sqlite_path'] = str(db_path)
+    cfg['lock']['path'] = str(tmp_path / ".lock")
+    cfg['logging']['file'] = str(tmp_path / "pipeline.log")
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(_yaml.safe_dump(cfg))
+
+    monkeypatch.setenv('YOUTUBE_API_KEY', 'test-key-not-real')
+    monkeypatch.delenv('YTMON_DB', raising=False)
+    clients = []
+
+    def fake_client(**kw):
+        clients.append(FakeYouTube(kw['governor'], comment_pages=1))
+        return clients[-1]
+    monkeypatch.setattr(cli, 'YouTubeAPIClient', fake_client)
+    monkeypatch.setattr(cli, '_now_pacific', lambda: pacific_now)
+    return cli, db_path, cfg_path, clients
+
+
+def test_sweep_outside_its_window_calls_nothing_and_writes_nothing(tmp_path, monkeypatch, capsys):
+    from datetime import datetime as _datetime
+    cli, db_path, cfg_path, clients = _cli_setup(
+        tmp_path, monkeypatch, _datetime(2026, 12, 1, 10, 0, tzinfo=PACIFIC))
+
+    rc = cli.main(['run', '--sweep', '--config', str(cfg_path)])
+
+    assert rc == 0
+    assert clients == []                      # no client, so no call
+    con = sqlite3.connect(str(db_path))
+    assert con.execute("SELECT COUNT(*) FROM run_log").fetchone()[0] == 0
+    assert con.execute("SELECT COUNT(*) FROM quota_ledger").fetchone()[0] == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    assert record['sweep'] == 'skipped' and record['reason'] == 'outside_window'
+
+
+def test_ignore_window_runs_the_sweep(tmp_path, monkeypatch, capsys):
+    from datetime import datetime as _datetime
+    cli, db_path, cfg_path, clients = _cli_setup(
+        tmp_path, monkeypatch, _datetime(2026, 12, 1, 10, 0, tzinfo=PACIFIC))
+
+    rc = cli.main(['run', '--sweep', '--ignore-window', '--config', str(cfg_path)])
+
+    assert rc == 0
+    assert len(clients) == 1 and clients[0].calls
+    gov = clients[0].governor
+    assert gov.daily_budget == 9800                       # sweep.budget, not 9,000
+    assert gov.stop_before_reset_minutes == 15
+    con = sqlite3.connect(str(db_path))
+    assert [r[0] for r in con.execute("SELECT stage FROM run_log")] == ['sweep_comments']
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report['mode'] == 'sweep'
+    assert 'sweep_comments' in report['stages']
+
+
+def test_daily_run_keeps_its_stage_allowances(tmp_path, monkeypatch):
+    """Recorded on bf27001 before the sweep change; must not move."""
+    opened = _budget_spy(monkeypatch)
+    con, gov, yt = fresh(tmp_path / "t.db", tiers=(0, 1, 2))
+    cfg = json.loads(json.dumps(CFG))
+    cfg['collect_tiers'] = [0, 1, 2]
+    report = daily.run(con, yt, cfg)
+
+    assert [(b.share, b.allowance) for b in opened] == [
+        (0.2, 100), (0.2, 99), (0.2, 99), (0.4, 197)]
+    assert report['units_spent'] == 54
+    assert report['stages']['comments']['units'] == 48
+    assert [r[0] for r in _run_rows(con)] == [
+        'resolve_channels', 'discover_uploads', 'refresh_videos', 'harvest_comments']
+
+
+def test_daily_queue_order_is_unchanged(tmp_path):
+    """Recorded on bf27001 before the sweep change; must not move."""
+    con, gov, yt = fresh(tmp_path / "q.db", tiers=(0, 1, 0))
+    cfg = json.loads(json.dumps(CFG))
+    cfg['collect_tiers'] = [0, 1, 2]
+    for vid, ch, pub in [('a', CH[0], '2026-09-10T00:00:00Z'), ('b', CH[1], '2026-09-20T00:00:00Z'),
+                         ('c', CH[2], '2026-09-05T00:00:00Z'), ('d', CH[0], '2026-09-25T00:00:00Z'),
+                         ('e', CH[1], '2026-09-01T00:00:00Z')]:
+        con.execute("INSERT INTO videos (video_id, channel_id, published_at, comments_state) "
+                    "VALUES (?, ?, ?, 'pending')", (vid, ch, pub))
+    con.commit()
+    assert [r['video_id'] for r in daily._comment_queue(con, cfg)] == ['d', 'a', 'c', 'b', 'e']
+
+
+def test_queue_order_argument_default_and_oldest_first(tmp_path):
+    con, gov, yt = fresh(tmp_path / "q.db", tiers=(0, 1, 0))
+    cfg = json.loads(json.dumps(CFG))
+    cfg['collect_tiers'] = [0, 1, 2]
+    for vid, ch, pub in [('a', CH[0], '2026-09-10T00:00:00Z'), ('b', CH[1], '2026-09-20T00:00:00Z'),
+                         ('c', CH[2], '2026-09-05T00:00:00Z'), ('d', CH[0], '2026-09-25T00:00:00Z'),
+                         ('e', CH[1], '2026-09-01T00:00:00Z')]:
+        con.execute("INSERT INTO videos (video_id, channel_id, published_at, comments_state) "
+                    "VALUES (?, ?, ?, 'pending')", (vid, ch, pub))
+    con.commit()
+    ids = lambda **kw: [r['video_id'] for r in daily._comment_queue(con, cfg, **kw)]
+    assert ids(order='newest_first') == ids() == ['d', 'a', 'c', 'b', 'e']
+    assert ids(order='oldest_first') == ['c', 'a', 'd', 'e', 'b']   # tier still first
+    with pytest.raises(ValueError):
+        ids(order='random')
+
+
+# --- edge cases -------------------------------------------------------------
+
+def test_sweep_with_an_empty_queue_writes_one_zero_row(tmp_path):
+    con, gov, yt = _sweep_env(tmp_path)
+    report = daily.run_sweep(con, yt, _sweep_cfg())
+    assert yt.calls == []
+    rows = _run_rows(con)
+    assert len(rows) == 1 and rows[0][0] == 'sweep_comments'
+    assert rows[0][1] == 0 and rows[0][2] == 0
+    assert report['units_spent'] == 0
+
+
+def test_sweep_with_the_ledger_already_at_budget_spends_nothing(tmp_path):
+    con, gov, yt = _sweep_env(tmp_path)
+    _preload_ledger(con, 9800)
+    _pending(con, 'v1', CH[0], 25)
+
+    daily.run_sweep(con, yt, _sweep_cfg())
+
+    assert yt.calls == []
+    rows = _run_rows(con)
+    assert len(rows) == 1 and rows[0][0] == 'sweep_comments' and rows[0][1] == 0
+    assert gov.spent_today() == 9800
+
+
+class _CountingFake(FakeYouTube):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.attempts = 0
+
+    def comment_threads(self, video_id, page_token=None, order="time"):
+        self.attempts += 1
+        return super().comment_threads(video_id, page_token, order)
+
+
+def test_quota_exhausted_on_the_first_call_stops_the_sweep_cleanly(tmp_path):
+    """The key was spent outside the governor: one refusal ends the stage."""
+    con, _, _ = fresh(tmp_path / "s.db")
+    gov = QuotaGovernor(con, 9800, forbidden_endpoints=DAILY_FORBIDDEN_ENDPOINTS)
+    yt = _CountingFake(gov, quota_after=0)
+    for vid, age in (('v1', 25), ('v2', 20), ('v3', 2)):
+        _pending(con, vid, CH[0], age)
+
+    daily.run_sweep(con, yt, _sweep_cfg())
+
+    assert yt.attempts == 1                   # no call after the refusal
+    states = {r[0]: r[1] for r in con.execute(
+        "SELECT video_id, comments_state FROM videos")}
+    assert set(states.values()) == {'pending'}
+    assert [r[0] for r in _run_rows(con)] == ['sweep_comments']
+
+
+def test_quota_exhausted_also_stops_the_daily_comment_stage(tmp_path):
+    """
+    Deliberate change to the daily path (agreed 2026-12-01): the loop used to
+    move on to the next video after a refusal, so the real client made one
+    more call per queued video, each answered 403.
+    """
+    con, _, _ = fresh(tmp_path / "s.db")
+    gov = QuotaGovernor(con, 9000, forbidden_endpoints=DAILY_FORBIDDEN_ENDPOINTS)
+    yt = _CountingFake(gov, quota_after=0)
+    for vid, age in (('v1', 25), ('v2', 20), ('v3', 2)):
+        _pending(con, vid, CH[0], age)
+
+    result = daily.harvest_comments(con, yt, CFG, 'daily-run')
+
+    assert yt.attempts == 1
+    assert result['videos_done'] == 1
+    assert [r[0] for r in _run_rows(con)] == ['harvest_comments']
+
+
+# --- healthcheck and the sweep ----------------------------------------------
+
+# 07:30 Rome on 2026-10-19 is 22:30 Pacific on 10-18: the sweep row lands in
+# the same Rome day as that morning's 09:18 run.
+SWEEP_START = '2026-10-19T05:30:00.100000'
+SWEEP_END = '2026-10-19T05:48:12.300000'
+
+
+def _sweep_row(units=3386, items=40000, due=5000, start=SWEEP_START, end=SWEEP_END):
+    return (('sweep_comments', units, items,
+             f'1200/{due} videos, 0 expired, t0 discovered=1 due={due}'),), start, end
+
+
+def _add_sweep(con, **kw):
+    rows, start, end = _sweep_row(**kw)
+    _hc_add(con, rows, 'sweep1', start, end)
+
+
+def test_sweep_row_does_not_stand_in_for_a_missing_harvest_comments(hc):
+    con = _hc_db(FULL_RUN[:3])                # daily run died before comments
+    _add_sweep(con)
+    problems = _stage_problems(hc, con)
+    assert len(problems) == 1
+    assert 'no run_log row for harvest_comments' in problems[0]
+
+
+def test_a_sweep_alone_is_not_a_daily_run(hc):
+    con = _hc_db(())
+    _add_sweep(con)
+    problems = _stage_problems(hc, con)
+    assert len(problems) == 1 and 'No run recorded for 2026-10-19' in problems[0]
+
+
+def test_sweep_not_expected_and_absent_is_ok(hc):
+    con = _hc_db(FULL_RUN)
+    assert hc.checks(con, now=HC_NOW, sweep_expected=False) == []
+
+
+def test_sweep_expected_and_recent_is_ok(hc):
+    con = _hc_db(FULL_RUN)
+    _add_sweep(con)
+    assert hc.checks(con, now=HC_NOW, sweep_expected=True) == []
+
+
+def test_sweep_expected_and_absent_is_one_problem(hc):
+    con = _hc_db(FULL_RUN)
+    problems = hc.checks(con, now=HC_NOW, sweep_expected=True)
+    assert len(problems) == 1
+    assert 'sweep_comments' in problems[0]
+
+
+def test_sweep_expected_and_older_than_36_hours_is_one_problem(hc):
+    con = _hc_db(FULL_RUN)
+    _add_sweep(con, start='2026-10-17T05:30:00', end='2026-10-17T05:48:00')
+    problems = hc.checks(con, now=HC_NOW, sweep_expected=True)
+    assert len(problems) == 1 and 'sweep_comments' in problems[0]
+
+
+def test_zero_unit_sweep_is_healthy(hc):
+    """
+    The sweep found nothing left to spend. At 11:00 Rome the healthcheck still
+    judges the previous day's run, so the 0-unit sweep is the newest row; it
+    must not read as a dead daily run.
+    """
+    con = _hc_db(FULL_RUN, start='2026-10-18T07:18:01', end='2026-10-18T07:49:40')
+    _add_sweep(con, units=0, items=0, due=5000)
+    now = _dt(2026, 10, 19, 9, 0, 0)          # 11:00 Rome
+    assert hc.checks(con, now=now, sweep_expected=True) == []
+
+
+def test_shipped_config_does_not_expect_a_sweep_yet():
+    hc_mod = _hc()
+    assert hc_mod.sweep_expected() is False
