@@ -2120,6 +2120,9 @@ def hc(tmp_path):
     module = _hc()
     module.DATA_MOUNT = str(tmp_path)
     module.BACKUP_LOG = str(_backup_log(tmp_path, '2026-10-19T01:34:27Z', 'ok'))
+    # Host state, like the two above: the shipped config's sweep.expected must
+    # not leak into tests that do not pass sweep_expected themselves.
+    module.sweep_expected = lambda path=None: False
     return module
 
 
@@ -3076,6 +3079,7 @@ def test_zero_unit_sweep_is_healthy(hc):
     assert hc.checks(con, now=now, sweep_expected=True) == []
 
 
-def test_shipped_config_does_not_expect_a_sweep_yet():
+def test_shipped_config_expects_the_sweep():
+    """sweep.expected set true on 2026-12-01, after the gate and the NUC dry run."""
     hc_mod = _hc()
-    assert hc_mod.sweep_expected() is False
+    assert hc_mod.sweep_expected() is True
