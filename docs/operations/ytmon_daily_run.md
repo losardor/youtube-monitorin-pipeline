@@ -204,6 +204,63 @@ Alerts when any of these holds:
 A missing mount is reported, not fatal: a check that dies is indistinguishable
 from one that passed.
 
+## End-of-day sweep
+
+**What it does.** A second run each day, about 90 minutes before the quota
+reset (midnight US/Pacific), that spends what the day has left on **tier 0
+comments, oldest first**: the videos closest to leaving their 30-day window,
+which carry near-final threads and are the next to be lost. The 09:18 run
+leaves about 2,600 budget units plus the 1,000 headroom unspent (1 Dec 2026:
+6,414 of 9,000).
+
+- Comments stage only, restricted to `sweep.max_tier` (0), queue ordered by
+  `published_at` ascending within the tier. Pending videos resume from their
+  stored cursor, exactly as in the daily run.
+- Budget: `sweep.budget` (9,800 of the key's 10,000) minus everything already
+  in today's `quota_ledger`, all of it given to the one stage. A day that has
+  already spent `sweep.budget` sweeps nothing and logs a 0-unit row.
+- Stops through the budget path, so it always writes its `run_log` row: no
+  call within `sweep.stop_before_reset_minutes` (15) of midnight Pacific, and
+  none once the Pacific day has changed. It cannot spend the next day's quota.
+- Stops at the first `QuotaExhausted` (the key used outside the governor);
+  the video stays pending. Since 2026-12-01 the daily comment stage stops the
+  same way instead of trying every remaining video.
+- Logs as stage `sweep_comments`, never `harvest_comments`, so the healthcheck
+  can still see a daily run that died before its comment stage. Report lines
+  go to `logs/sweep.jsonl`, apart from `logs/run.jsonl`.
+- Refuses to start outside `sweep.start_window_pacific` (22:15–22:59 Pacific):
+  exit 0, one line in `pipeline.log` and one `{"sweep": "skipped", ...}` line
+  in `sweep.jsonl`, no lock, no database, no API call, no `run_log` row.
+- Takes the same lock as the daily run (`flock -n "$YTMON_LOCK"` in the
+  wrapper, `lock.path` in `daily.py`). `timeout 95m` is a backstop for a hang
+  only.
+
+**Schedule.** Two cron lines in Rome time, `30 6 * * *` and `30 7 * * *`,
+calling `deploy/run_sweep.sh`; the window guard lets exactly one run each day
+(see the comment block in `deploy/ytmon-cron`).
+
+**By hand.**
+
+```bash
+cd ~/ytmon/code
+deploy/run_sweep.sh                     # as cron does; refused outside the window
+set -a; . ./.env; set +a                # or by hand, from the venv:
+.venv/bin/python daily.py run --sweep --ignore-window             # any time of day
+.venv/bin/python daily.py run --sweep --ignore-window --budget 0  # dry run: no call
+tail -1 logs/sweep.jsonl | python3 -m json.tool
+```
+
+`--budget` overrides `sweep.budget`. A manual sweep still stops 15 minutes
+before the Pacific reset.
+
+**Healthcheck.** `sweep_comments` rows never count towards the four expected
+stages, nor as "the last run". With `sweep.expected: true`, one problem line
+is reported when no `sweep_comments` row finished in the last 36 hours. A
+sweep that found nothing to spend (0 units) is healthy.
+
+**Turning it off.** Set `sweep.expected: false` in `config/config_daily.yaml`
+and remove the two cron lines. Nothing else depends on it.
+
 ## Coexistence with the backfill
 
 `daily.py` and `collect.py` write the same file and take the same advisory
