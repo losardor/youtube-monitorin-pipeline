@@ -199,7 +199,10 @@ def test_export_does_not_write_to_the_database(tmp_path):
         db.chmod(0o644)
     assert r.returncode == 0, r.stderr
     assert _sha(db) == before
-    assert not Path(str(db) + '-wal').exists()
+    # A read-only reader of a WAL database may leave an empty -wal and -shm
+    # behind (it cannot remove them); it must not leave a frame in the -wal.
+    wal = Path(str(db) + '-wal')
+    assert not wal.exists() or wal.stat().st_size == 0
 
 
 # ---------------------------------------------------------------------------

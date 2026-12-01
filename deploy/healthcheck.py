@@ -66,7 +66,9 @@ RUN_EXPECTED_BY = time(12, 0)
 # that found nothing left to spend (0 units) is healthy.
 SWEEP_STAGE = 'sweep_comments'
 SWEEP_STALE_HOURS = 36
-CONFIG = os.environ.get('YTMON_CONFIG', str(ROOT / 'config' / 'config_daily.yaml'))
+# YTMON_CONFIG as deploy/paths.sh exports it; a relative path is read from the
+# checkout, as daily.py reads it under the wrappers (which cd to $ROOT).
+CONFIG = str(ROOT / (os.environ.get('YTMON_CONFIG') or 'config/config_daily.yaml'))
 STAGE_OUTPUT_RE = {
     'discover_uploads': re.compile(r'^(\d+)/\d+ due channels scanned'),
     'harvest_comments': re.compile(r'^(\d+)/\d+ videos'),

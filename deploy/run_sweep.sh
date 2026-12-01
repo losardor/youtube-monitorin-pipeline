@@ -34,5 +34,5 @@ fi
 
 mkdir -p logs "$(dirname "$YTMON_LOCK")"
 exec flock -n "$YTMON_LOCK" \
-  timeout 95m .venv/bin/python daily.py run --sweep --config config/config_daily.yaml \
+  timeout 95m .venv/bin/python daily.py run --sweep --config "$YTMON_CONFIG" \
   >> logs/sweep.jsonl 2>> logs/pipeline.log

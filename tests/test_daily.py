@@ -1219,17 +1219,19 @@ def test_excluded_tier_is_never_queued_for_videos_or_comments(tmp_path):
 
 def test_shipped_config_collects_the_gated_tiers(tmp_path):
     """
-    The committed daily config collects tiers 0-2 and never tier 3.
+    The committed daily config collects tier 0 only, and never tier 3.
 
-    Tier 2 was admitted once the rule-(a) tightening brought it to 8% false
-    positives on a 50-row redraw, under the 15% threshold. Tier 3 stays out
-    unconditionally, which is the part that must not regress.
+    Until 2026-12-01 it collected tiers 0-2 (tier 2 admitted once the rule-(a)
+    tightening brought it to 8% false positives on a 50-row redraw). On that
+    day tiers 1 and 2 moved to a separate project with its own API client
+    (tier split brief). Tier 3 stays out unconditionally, which is the part
+    that must not regress.
     """
     import yaml
     cfg = yaml.safe_load(open('config/config_daily.yaml'))
-    assert cfg['collect_tiers'] == [0, 1, 2]
+    assert cfg['collect_tiers'] == [0]
     from src.daily import collect_tiers
-    assert collect_tiers(cfg) == [0, 1, 2]
+    assert collect_tiers(cfg) == [0]
     assert 3 not in collect_tiers(cfg)
 
 
@@ -1318,6 +1320,10 @@ def test_discovery_cadence_covers_the_frame_over_fourteen_days(tmp_path, pacific
     """
     cfg = _cadence_cfg()
     cfg['quota']['daily_budget'] = 10000
+    # The shipped schedule over the whole frame. Since 2026-12-01 the shipped
+    # config collects tier 0 only and tiers 1-2 run as a separate project from
+    # the same schedule; pinning the tiers keeps this test about the cadence.
+    cfg['collect_tiers'] = [0, 1, 2]
 
     db = Database(db_path=str(tmp_path / "cadence.db"))
     con = db.conn

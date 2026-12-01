@@ -90,7 +90,17 @@ schedule:
 # outlets dropped): the redraw measured 8% false positives against a 15%
 # threshold, 6.3% pooled over 63 hand-checked rows (LOGBOOK, 2026-09-16).
 # Tier 3 is never collected whatever this says.
-collect_tiers: [0, 1, 2]
+#
+# Tier 0 only from 2026-12-01 (decision of that day; takes effect on the
+# Pacific day of the first run after deploy, recorded in the LOGBOOK). The
+# monitoring splits into two research projects, each its own API client: this
+# one keeps tier 0, the NewsGuard frame, aiming at complete coverage; tiers 1
+# and 2 move to Emanuele Brugnoli's project on emergent news media, with its
+# own key, database and config (YTMON_CONFIG=config/local.yaml). Tier 1 and 2
+# rows already collected stay in this database as a record and are no longer
+# queued by any stage. The per-tier entries for 1 and 2 above are kept so the
+# same file documents the cadence that project starts from.
+collect_tiers: [0]
 
 limits:
   max_upload_pages_per_channel: 2    # 2 pages = up to 100 recent uploads

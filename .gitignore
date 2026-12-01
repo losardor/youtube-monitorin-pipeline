@@ -100,3 +100,6 @@ data/excluded.csv
 data/review_queue.csv
 reports/resolution_summary.md
 reports/m2_summary.md
+
+# Per-host daily config (YTMON_CONFIG); never committed
+config/local.yaml

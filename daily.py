@@ -37,6 +37,17 @@ from src.youtube_client import YouTubeAPIClient       # noqa: E402
 
 DEFAULT_CONFIG = 'config/config_daily.yaml'
 
+
+def config_path(arg: str | None) -> str:
+    """
+    --config if given, else YTMON_CONFIG, else config/config_daily.yaml.
+
+    YTMON_CONFIG (set in .env, exported by deploy/paths.sh) lets a host run the
+    same code with its own untracked config/local.yaml, so updates arrive by
+    git pull without conflicts. Added for the tier split of 2026-12-01.
+    """
+    return arg or os.environ.get('YTMON_CONFIG') or DEFAULT_CONFIG
+
 logger = logging.getLogger('daily')
 
 
@@ -107,7 +118,7 @@ def open_db(cfg: dict, allow_replica: bool = False) -> Database:
 
 
 def cmd_run(args) -> int:
-    cfg = load_config(args.config)
+    cfg = load_config(config_path(args.config))
     setup_logging(cfg)
 
     sweep = None
@@ -179,7 +190,7 @@ def cmd_run(args) -> int:
 
 def cmd_status(args) -> int:
     # Database only: no client is constructed, so no key is needed.
-    cfg = load_config(args.config, require_key=False)
+    cfg = load_config(config_path(args.config), require_key=False)
     db = open_db(cfg, allow_replica=args.i_know_this_is_a_replica)
     con = db.conn
     budget = cfg['quota']['daily_budget']
@@ -316,7 +327,8 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest='command', required=True)
 
     p_run = sub.add_parser('run', help='Execute the daily stages')
-    p_run.add_argument('--config', default=DEFAULT_CONFIG)
+    p_run.add_argument('--config', default=None,
+                       help='Config file (default: $YTMON_CONFIG, else %s)' % DEFAULT_CONFIG)
     p_run.add_argument('--stages', nargs='+', default=list(stages.DEFAULT_STAGES),
                        choices=list(stages.STAGES),
                        help='Stages to run, in order')
@@ -337,7 +349,8 @@ def main(argv=None) -> int:
     p_run.set_defaults(func=cmd_run)
 
     p_status = sub.add_parser('status', help='Print quota, tiers, and last run')
-    p_status.add_argument('--config', default=DEFAULT_CONFIG)
+    p_status.add_argument('--config', default=None,
+                          help='Config file (default: $YTMON_CONFIG, else %s)' % DEFAULT_CONFIG)
     p_status.add_argument('--i-know-this-is-a-replica', action='store_true',
                        help='Operate on a *.replica.db file. Production is on the cluster.')
     p_status.set_defaults(func=cmd_status)
