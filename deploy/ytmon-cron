@@ -31,8 +31,9 @@ CRON_TZ=Europe/Rome
 # (22:15-22:59 Pacific), so exactly one of them runs a day:
 #   07:30 Rome = 22:30 Pacific normally     (06:30 Rome = 21:30: refused)
 #   06:30 Rome = 22:30 Pacific in the gaps  (07:30 Rome = 23:30: refused)
-# Minutes :30 clear the 03:34 backup, the 09:18 run, the 11:05 summary and
-# the NUC's */15 jobs. makerfaire-nuc form (system timezone Europe/Rome, no
+# Minutes :30 clear the 03:34 backup, the 09:18 run and the 11:05 summary;
+# they coincide with the NUC's light */15 jobs (dashboard refresh, monitor-bot
+# NUC check), which share no file or lock with ytmon. makerfaire-nuc form (system timezone Europe/Rome, no
 # CRON_TZ line; the PATH line already in that crontab finds tgsignal-wrap, so
 # a lock collision (exit 1) or a crash reaches the monitor bot, while an
 # outside-window refusal exits 0 and stays quiet):
