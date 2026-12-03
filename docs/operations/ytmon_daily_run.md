@@ -136,7 +136,7 @@ Steps:
 | Location | Retention |
 |---|---|
 | `/data/ytmon/backups/` | 14 daily database backups |
-| NAS `ytmon/backups/` | 3 daily, then weekly for 8 weeks, then monthly indefinitely |
+| NAS `ytmon/backups/` | 4 daily, Sundays for 8 weeks, the 1st of every month indefinitely (`deploy/nas_prune.py`) |
 | NAS raw tarballs | indefinitely — small, and they represent quota already spent |
 
 ### The NAS is a shared resource

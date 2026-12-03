@@ -81,41 +81,17 @@ ls -1t "$LOCAL"/ytmon_*.db.gz 2>/dev/null | tail -n +15 | while read -r f; do
   log "  removing local $(basename "$f")"; rm -f "$f"
 done
 
-# NAS: 3 daily, then one per week for 8 weeks, then one per month forever.
-# Narrowed from 14 daily on 2026-09-18: a full database backup is ~190 MB and
-# grows daily, so 14 dailies on a shared NAS is several GB of near-duplicates
-# for little recovery value. Three days covers the realistic 'yesterday was
-# wrong' case; the weekly and monthly tiers cover everything older.
-# Raw tarballs are kept indefinitely -- they are small and represent quota spent.
+# NAS: 4 daily, Sundays for 8 weeks, the 1st of every month forever
+# (deploy/nas_prune.py; `python3 deploy/nas_prune.py "$NAS" --dry-run` shows
+# what it would do). Narrowed from 14 daily on 2026-09-18: a full database
+# backup is ~190 MB and grows daily, so 14 dailies on a shared NAS is several
+# GB of near-duplicates for little recovery value. The daily copies cover the
+# realistic 'yesterday was wrong' case; the weekly and monthly tiers cover
+# everything older. Raw tarballs are kept indefinitely -- they are small and
+# represent quota spent.
 if [ -d "$NAS" ] && [ "$NAS_GUARD_TRIPPED" = "0" ]; then
-  log "pruning NAS (3 daily, 8 weekly, then monthly; raw kept forever)"
-  python3 - "$NAS" <<'PYEOF' | while read -r line; do log "  $line"; done
-import os, re, sys
-from datetime import date, timedelta
-nas = sys.argv[1]
-pat = re.compile(r'^ytmon_(\d{4}-\d{2}-\d{2})\.db\.gz$')
-files = {}
-for name in os.listdir(nas):
-    m = pat.match(name)
-    if m:
-        files[date.fromisoformat(m.group(1))] = name
-if not files:
-    sys.exit(0)
-today = max(files)
-keep = set()
-for d in files:
-    age = (today - d).days
-    if age <= 3:
-        keep.add(d)                      # the last three days
-    elif age <= 3 + 56:
-        if d.weekday() == 6:
-            keep.add(d)                  # one per week (Sundays) for 8 weeks
-    elif d.day == 1:
-        keep.add(d)                      # one per month, indefinitely
-for d in sorted(set(files) - keep):
-    os.remove(os.path.join(nas, files[d]))
-    print(f"removing NAS {files[d]}")
-PYEOF
+  log "pruning NAS (4 daily, 8 weekly, monthly on the 1st; raw kept forever)"
+  python3 deploy/nas_prune.py "$NAS" | while read -r line; do log "  $line"; done
 fi
 
 # ---- storage ledger ------------------------------------------------------

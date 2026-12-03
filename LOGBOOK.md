@@ -400,6 +400,26 @@ on the same inode, so they will contend on Linux, but **this needs confirming on
 
 ---
 
+## 2026-12-03: Healthcheck "NAS grew 52%" is a false alarm; sweeps of 2 and 3 Dec healthy
+
+### Summary
+- **Alert:** the 12:46 healthcheck exited 1 on 2 Dec (+1.21 GB, +101%) and 3 Dec (+1.24 GB, +52%); the monitor bot sent both. Cause: the `.225` share started empty on 1 Dec and holds one more daily backup each day (1.20, 1.21, 1.24 GB). The NAS prune keeps copies up to 3 days older than the newest, so it can remove nothing before 5 Dec. A single backup (1.24 GB) is now larger than the rule's 1 GB floor, which no longer filters the ramp-up. The alert will fire once more on 4 Dec, then stop.
+- **No duplicates or stray files** under `/mnt/nas/ruggiero/ytmon/`: exactly three `ytmon_*.db.gz`, identical in size to the local copies.
+- **Retention defect found:** in `backup.sh` a 1st-of-month copy aged 4 to 59 days is kept only if it is a Sunday, so the monthly tier never fills (`ytmon_2026-12-01.db.gz` goes on 5 Dec). Steady state under the current code: about 12 copies ≈ 15 GB by end of January 2027, then about 0.16 to 0.31 GB a day. The 500 GB guard is a free-space floor on the shared, 94%-full share; ytmon alone cannot reach it on any realistic horizon.
+- **`--dry-run` in the NUC crontab is intended** (alerts through the monitor bot since the cutover; no notify secrets on the NUC). Who received the server-era mail is not verified.
+- **Sweeps:** 2 Dec 07:30 Rome `1bdf226b68e0` 3,386 units, 3 Dec `8545b6f9d854` 3,238 units; Pacific days 2026-12-01 and 2026-12-02 both at 9,800. 06:30 skipped lines present. The 09:18 runs of 1 to 3 Dec are complete (3 Dec `07a2a8bebd8c` 6,398 units).
+- Read-only check by Claude Code; nothing on the NUC was changed. `daily.py status` was not run, because it opens the database read-write.
+- Report with evidence and one proposed fix per finding: `docs/reports/healthcheck_nas_2026-12-03.md`.
+
+### Fix: monthly tier (branch `fix/nas-monthly-tier`)
+- The NAS prune moved out of the `backup.sh` heredoc into `deploy/nas_prune.py` (standard library, system `python3`, `--dry-run` lists what it would remove and keep). The policy is now 4 daily copies, Sundays for 8 weeks, and **the 1st of every month kept indefinitely, whatever its weekday**. Comments, the log line and the ops-doc table say "4 daily" (the code always kept ages 0 to 3).
+- `--dry-run --today YYYY-MM-DD` evaluates the policy as of a later day, as if that day's backup existed (ages from the later of the newest backup and `--today`); `--today` without `--dry-run` is refused.
+- `tests/test_nas_prune.py`, 12 tests: 1 Dec 2026 (a Tuesday) kept at age 4 and through 2027; 1 Aug 2027 (a Sunday) kept past the weekly tier; steady state; the CLI in dry-run and real modes, with raw tarballs left alone; `--today` (the live 3 Dec set as of 5 Dec keeps 1 Dec; refused without `--dry-run`). Against the old logic, the two Tuesday tests and the steady-state test fail.
+- Gate: Mac (Python 3.10.12) 266 passed, 13 skipped; NUC scratch copy `~/ytmon/dryrun/nas-tier-test/` (`~/ytmon/code/.venv`, Python 3.12.16) 278 passed, 1 skipped (production database not present).
+- Left for later: the healthcheck NAS rule and a read-only `daily.py status`.
+
+---
+
 ## 2026-12-01: Tier 0 only from Pacific day 2026-12-02; tiers 1 and 2 move to a separate project
 
 ### Summary
