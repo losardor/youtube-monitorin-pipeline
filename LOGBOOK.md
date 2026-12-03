@@ -416,7 +416,14 @@ on the same inode, so they will contend on Linux, but **this needs confirming on
 - `--dry-run --today YYYY-MM-DD` evaluates the policy as of a later day, as if that day's backup existed (ages from the later of the newest backup and `--today`); `--today` without `--dry-run` is refused.
 - `tests/test_nas_prune.py`, 12 tests: 1 Dec 2026 (a Tuesday) kept at age 4 and through 2027; 1 Aug 2027 (a Sunday) kept past the weekly tier; steady state; the CLI in dry-run and real modes, with raw tarballs left alone; `--today` (the live 3 Dec set as of 5 Dec keeps 1 Dec; refused without `--dry-run`). Against the old logic, the two Tuesday tests and the steady-state test fail.
 - Gate: Mac (Python 3.10.12) 266 passed, 13 skipped; NUC scratch copy `~/ytmon/dryrun/nas-tier-test/` (`~/ytmon/code/.venv`, Python 3.12.16) 278 passed, 1 skipped (production database not present).
-- Left for later: the healthcheck NAS rule and a read-only `daily.py status`.
+- Merged to `production` as `2256a07` (fix commit `11d5529`) and pushed.
+- **Deployed on makerfaire-nuc 2026-12-03 15:48 Rome:** `git pull --ff-only` in `~/ytmon/code`, `05e09a3` → `2256a07`, clean apart from the untracked `logs/run.jsonl` and `logs/sweep.jsonl`; nothing running, ytmon lock free; `bash -n deploy/backup.sh` ok. The pull also brought the documentation-only commits `0da34f0`, `be33c2c` and `6bca410` (tier split gate 2 report). The first backup on the new code is 4 Dec 03:34.
+- **Dry runs on the live NAS** (`python3` from the cron `PATH`, `~/bots/venv`, 3.10.12; nothing removed, the three files unchanged before and after):
+  - as of now (newest copy 3 Dec): keep 1, 2 and 3 Dec;
+  - `--today 2026-12-05`: keep `ytmon_2026-12-01.db.gz`, 2 and 3 Dec, remove nothing;
+  - `--today 2026-12-06`: remove 2 Dec (an ordinary day at age 4), keep 1 Dec and 3 Dec.
+- `~/ytmon/dryrun/nas-tier-test/` removed after the deploy on Ruggiero's instruction.
+- Left for later: the healthcheck NAS rule (it will still fire on 4 Dec) and a read-only `daily.py status`.
 
 ---
 
